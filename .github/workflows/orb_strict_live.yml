@@ -1,0 +1,39 @@
+name: ORB Strict Live
+
+on:
+  workflow_dispatch:      # cron-job.org se 09:18:30 IST par trigger karo (best)
+    inputs:
+      test:
+        description: 'Test mode (time/weekend guard ignore): true/false'
+        required: false
+        default: 'false'
+  schedule:
+    - cron: '49 3 * * 1-5'   # 09:19 IST backup (GitHub aksar late chalata hai)
+
+jobs:
+  orb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install fyers-apiv3 pyotp pandas numpy requests
+
+      - name: Run ORB Strict
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ORB_TEST: ${{ inputs.test }}
+        run: python orb_strict_live.py
