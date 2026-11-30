@@ -1,13 +1,3 @@
-"""
-Standalone Live Scanner: VWAP C + SHORT (09:25 - 12:00 IST) — Exact 60 Backtested Stocks
-- Built-in Fyers v3 TOTP login (with TOTP rollover guard) + Telegram
-- Zero-Delay Sync: Cron 1 min early (4,9,14... IST) ya exact 5m (0,5,10... IST) dono support karta hai
-- Fast Green-Day Exit: Nifty >= +0.20% par sirf 1 API call mein exit
-- Smart 2-Step Scan on exact 60 backtested stocks:
-  Step 1: 2 batch quote calls (50 + 10) -> sirf weak stocks (<= -0.80% & < Day Open)
-  Step 2: 5m history scan on weak candidates (<= 43 calls) -> exact VWAP C rejection rules
-- Strictly <= 47 API calls/run (~8-12s scan, 0 rate-limit/-429 risk on Fyers 50 req/min limit)
-"""
 import base64
 import hashlib
 import html
