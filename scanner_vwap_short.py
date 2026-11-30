@@ -552,4 +552,35 @@ def run_once(app_id, token, symbols, now_dt=None):
     state["sent"] = sorted(sent)
     save_state(state)
     elapsed = (datetime.now(IST) - scan_start).total_seconds()
-    print(f"Done in {elapsed:.1f}s | Nifty: {latest_n:+.2f}% | Candidates: {len(candidates)} | Valid: {len(sigs)} | Fai
+    print(f"Done in {elapsed:.1f}s | Nifty: {latest_n:+.2f}% | Candidates: {len(candidates)} | Valid: {len(sigs)} | Failed: {failed} | Sent: {fresh}")
+
+
+def main():
+    now = datetime.now(IST)
+    app_id = os.environ["FYERS_APP_ID"].strip()
+    symbols = get_symbols()
+    token = get_fyers_token(str(now.date()))
+
+    if RUN_MODE != "loop" and "--loop" not in sys.argv:
+        run_once(app_id, token, symbols)
+        return
+
+    print(f"VWAP C SHORT scanner started (LOOP mode, {len(symbols)} stocks, 09:25-12:00 IST)...")
+    while True:
+        now = datetime.now(IST)
+        cur_min = now.hour * 60 + now.minute
+        if cur_min > END_MIN + 2:
+            print("12:00 IST done. Exiting.")
+            break
+        if cur_min >= START_MIN:
+            try:
+                run_once(app_id, token, symbols, now_dt=now)
+            except Exception as e:
+                print(f"Cycle error (retrying next bar): {e}")
+        now = datetime.now(IST)
+        sleep_s = max(5, 300 - ((now.minute % 5) * 60 + now.second) + 6)
+        time.sleep(sleep_s)
+
+
+if __name__ == "__main__":
+    main()
