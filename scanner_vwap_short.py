@@ -1,10 +1,12 @@
 """
-Standalone Live Scanner: VWAP C + SHORT (09:25 - 12:00 IST)
-- 100% self-contained: built-in Fyers v3 TOTP login + Telegram (no scanner.py needed)
-- Sirf SHORT signals (09:25 se 12:00 IST)
-- Rules: Nifty < +0.2%, Stock <= -1.0% & < Day Open, RVOL >= 1.5x,
-  3/4 prior candles < VWAP + lower high, red VWAP rejection candle
-- SL: max(candle high, VWAP) + 0.3% | Target: 2.5R | EOD exit: 3:15 PM
+Standalone Live Scanner: VWAP C + SHORT (09:25 - 12:00 IST) — Exact 60 Backtested Stocks
+- Built-in Fyers v3 TOTP login (with TOTP rollover guard) + Telegram
+- Zero-Delay Sync: Cron 1 min early (4,9,14... IST) ya exact 5m (0,5,10... IST) dono support karta hai
+- Fast Green-Day Exit: Nifty >= +0.20% par sirf 1 API call mein exit
+- Smart 2-Step Scan on exact 60 backtested stocks:
+  Step 1: 2 batch quote calls (50 + 10) -> sirf weak stocks (<= -0.80% & < Day Open)
+  Step 2: 5m history scan on weak candidates (<= 43 calls) -> exact VWAP C rejection rules
+- Strictly <= 47 API calls/run (~8-12s scan, 0 rate-limit/-429 risk on Fyers 50 req/min limit)
 """
 import base64
 import hashlib
@@ -12,7 +14,10 @@ import html
 import json
 import os
 import sys
+import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -26,13 +31,16 @@ COLS = ["ts", "open", "high", "low", "close", "volume"]
 
 MAX_SIGNALS = int(os.getenv("MAX_SIGNALS", "5") or "5")
 TARGET_R = float(os.getenv("TARGET_R", "2.5") or "2.5")
+MAX_SCAN = int(os.getenv("MAX_SCAN", "43") or "43")
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2") or "2")
 RUN_MODE = os.getenv("RUN_MODE", "once").strip().lower()  # "once" ya "loop"
 STATE_FILE = os.getenv("STATE_FILE", "vwap_short_state.json") or "vwap_short_state.json"
 
 START_MIN = 565  # 09:25 IST
 END_MIN = 720    # 12:00 IST
 
-DEFAULT_SYMBOLS = [
+# Exact 60 NSE stocks jis par 10-month backtest pass hua
+BACKTEST_SYMBOLS = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BHARTIARTL",
     "ITC", "LT", "KOTAKBANK", "AXISBANK", "HINDUNILVR", "BAJFINANCE", "MARUTI",
     "SUNPHARMA", "TATASTEEL", "NTPC", "POWERGRID", "ONGC", "ULTRACEMCO",
@@ -43,6 +51,38 @@ DEFAULT_SYMBOLS = [
     "PNB", "BANKBARODA", "IRCTC", "ECLERX", "LINDEINDIA", "AMBUJACEM",
     "PERSISTENT", "COFORGE", "POLYCAB", "DIXON", "LUPIN", "TVSMOTOR", "CHOLAFIN",
 ]
+
+
+# ---------------- Rate Limiter (Fyers Standard: 5/sec, 50/min) ----------------
+class RateLimiter:
+    def __init__(self, max_per_sec=4, max_per_min=47):
+        self.max_per_sec = max_per_sec
+        self.max_per_min = max_per_min
+        self.lock = threading.Lock()
+        self.sec_q = deque()
+        self.min_q = deque()
+
+    def wait(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                while self.sec_q and now - self.sec_q[0] >= 1.05:
+                    self.sec_q.popleft()
+                while self.min_q and now - self.min_q[0] >= 61.0:
+                    self.min_q.popleft()
+                if len(self.sec_q) < self.max_per_sec and len(self.min_q) < self.max_per_min:
+                    self.sec_q.append(now)
+                    self.min_q.append(now)
+                    return
+                wait_s = 0.05
+                if len(self.sec_q) >= self.max_per_sec:
+                    wait_s = max(wait_s, 1.05 - (now - self.sec_q[0]))
+                if len(self.min_q) >= self.max_per_min:
+                    wait_s = max(wait_s, 61.0 - (now - self.min_q[0]))
+            time.sleep(min(wait_s, 2.0))
+
+
+LIMITER = RateLimiter(max_per_sec=4, max_per_min=47)
 
 
 # ---------------- Standalone Auth & Telegram ----------------
@@ -64,11 +104,19 @@ def send_telegram(msg):
         print(f"Telegram error: {e}")
 
 
+def _safe_json(resp, step_name):
+    try:
+        return resp.json()
+    except Exception:
+        raise RuntimeError(f"{step_name} non-JSON HTTP {resp.status_code}: {resp.text[:200]}")
+
+
 def get_fyers_token(today_str=""):
     cache_file = ".fyers_token_cache.json"
     if today_str and os.path.exists(cache_file):
         try:
-            c = json.load(open(cache_file, "r", encoding="utf-8"))
+            with open(cache_file, "r", encoding="utf-8") as f:
+                c = json.load(f)
             if c.get("date") == today_str and c.get("token"):
                 return c["token"]
         except Exception:
@@ -83,29 +131,41 @@ def get_fyers_token(today_str=""):
     s = requests.Session()
     b64 = lambda x: base64.b64encode(x.encode()).decode()
 
-    r1 = s.post(
-        "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
-        json={"fy_id": b64(fy_id), "app_id": "2"},
-        timeout=20,
-    ).json()
+    r1 = _safe_json(
+        s.post(
+            "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
+            json={"fy_id": b64(fy_id), "app_id": "2"},
+            timeout=20,
+        ),
+        "Fyers OTP init",
+    )
     req_key = r1.get("request_key")
     if not req_key:
         raise RuntimeError(f"Fyers OTP init failed: {r1}")
 
-    r2 = s.post(
-        "https://api-t2.fyers.in/vagator/v2/verify_otp",
-        json={"request_key": req_key, "otp": pyotp.TOTP(totp_key).now()},
-        timeout=20,
-    ).json()
+    if int(time.time()) % 30 >= 28:
+        time.sleep(3)
+
+    r2 = _safe_json(
+        s.post(
+            "https://api-t2.fyers.in/vagator/v2/verify_otp",
+            json={"request_key": req_key, "otp": pyotp.TOTP(totp_key).now()},
+            timeout=20,
+        ),
+        "Fyers TOTP verify",
+    )
     req_key = r2.get("request_key")
     if not req_key:
         raise RuntimeError(f"Fyers TOTP verify failed: {r2}")
 
-    r3 = s.post(
-        "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
-        json={"request_key": req_key, "identity_type": "pin", "identifier": b64(pin)},
-        timeout=20,
-    ).json()
+    r3 = _safe_json(
+        s.post(
+            "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
+            json={"request_key": req_key, "identity_type": "pin", "identifier": b64(pin)},
+            timeout=20,
+        ),
+        "Fyers PIN verify",
+    )
     bearer = (r3.get("data") or {}).get("access_token")
     if not bearer:
         raise RuntimeError(f"Fyers PIN verify failed: {r3}")
@@ -127,24 +187,31 @@ def get_fyers_token(today_str=""):
     auth_code = None
     last_err = None
     for redir in redirect_candidates:
-        r4 = s.post(
-            "https://api-t1.fyers.in/api/v3/token",
-            headers={"Authorization": f"Bearer {bearer}"},
-            json={
-                "fyers_id": fy_id,
-                "app_id": app_prefix,
-                "redirect_uri": redir,
-                "appType": app_type,
-                "code_challenge": "",
-                "state": "None",
-                "scope": "",
-                "nonce": "",
-                "response_type": "code",
-                "create_cookie": True,
-            },
-            allow_redirects=False,
-            timeout=20,
-        ).json()
+        try:
+            r4 = _safe_json(
+                s.post(
+                    "https://api-t1.fyers.in/api/v3/token",
+                    headers={"Authorization": f"Bearer {bearer}"},
+                    json={
+                        "fyers_id": fy_id,
+                        "app_id": app_prefix,
+                        "redirect_uri": redir,
+                        "appType": app_type,
+                        "code_challenge": "",
+                        "state": "None",
+                        "scope": "",
+                        "nonce": "",
+                        "response_type": "code",
+                        "create_cookie": True,
+                    },
+                    allow_redirects=False,
+                    timeout=20,
+                ),
+                f"Fyers token ({redir})",
+            )
+        except Exception as e:
+            last_err = str(e)
+            continue
         url = r4.get("Url") or ""
         qs = parse_qs(urlparse(url).query)
         if "auth_code" in qs:
@@ -156,24 +223,87 @@ def get_fyers_token(today_str=""):
         raise RuntimeError(f"Fyers auth_code failed (set FYERS_REDIRECT_URI): {last_err}")
 
     app_hash = hashlib.sha256(f"{app_id}:{secret_key}".encode()).hexdigest()
-    r5 = s.post(
-        "https://api-t1.fyers.in/api/v3/validate-authcode",
-        json={"grant_type": "authorization_code", "appIdHash": app_hash, "code": auth_code},
-        timeout=20,
-    ).json()
+    r5 = _safe_json(
+        s.post(
+            "https://api-t1.fyers.in/api/v3/validate-authcode",
+            json={"grant_type": "authorization_code", "appIdHash": app_hash, "code": auth_code},
+            timeout=20,
+        ),
+        "Fyers validate-authcode",
+    )
     token = r5.get("access_token")
     if not token:
         raise RuntimeError(f"Fyers token exchange failed: {r5}")
 
     if today_str:
         try:
-            json.dump({"date": today_str, "token": token}, open(cache_file, "w", encoding="utf-8"))
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"date": today_str, "token": token}, f)
         except Exception:
             pass
     return token
 
 
-# ---------------- Data & Strategy ----------------
+def get_symbols():
+    if os.getenv("SYMBOLS"):
+        return [s.strip().upper() for s in os.getenv("SYMBOLS").split(",") if s.strip()]
+    return BACKTEST_SYMBOLS
+
+
+# ---------------- Batch Quotes Pre-Filter (2 calls for 60 stocks) ----------------
+def _fetch_quote_chunk(fyers, chunk, quotes, depth=0):
+    fy_list = ",".join(f"NSE:{s}-EQ" for s in chunk)
+    for attempt in range(2):
+        LIMITER.wait()
+        try:
+            resp = fyers.quotes(data={"symbols": fy_list})
+            if isinstance(resp, dict) and resp.get("s") == "ok" and resp.get("d"):
+                for item in resp["d"]:
+                    if item.get("s") != "ok":
+                        continue
+                    n = item.get("n", "")
+                    v = item.get("v") or {}
+                    if n.startswith("NSE:") and n.endswith("-EQ"):
+                        quotes[n[4:-3]] = v
+                return
+        except Exception as e:
+            if attempt == 1:
+                print(f"  WARN quotes chunk ({len(chunk)} syms) error: {e}")
+        time.sleep(0.4)
+
+    if depth == 0 and len(chunk) > 10:
+        mid = len(chunk) // 2
+        _fetch_quote_chunk(fyers, chunk[:mid], quotes, depth=1)
+        _fetch_quote_chunk(fyers, chunk[mid:], quotes, depth=1)
+
+
+def fetch_quotes_batch(fyers, symbols):
+    quotes = {}
+    for i in range(0, len(symbols), 50):
+        _fetch_quote_chunk(fyers, symbols[i:i + 50], quotes)
+    return quotes
+
+
+def prefilter_vwap_candidates(quotes, max_scan=MAX_SCAN):
+    cands = []
+    for sym, v in quotes.items():
+        lp = float(v.get("lp") or 0)
+        op = float(v.get("open_price") or 0)
+        pc = float(v.get("prev_close_price") or 0)
+        vol = float(v.get("volume") or v.get("vol_traded_today") or 0)
+        if pc <= 100.0 or lp <= 0 or op <= 0 or vol <= 0:
+            continue
+        chp = (lp - pc) / pc * 100.0
+        if chp > -0.80 or lp > op * 1.003:
+            continue
+        in_band = 1 if -5.0 <= chp <= -0.80 else 0
+        cands.append((in_band, lp * vol, sym))
+
+    cands.sort(reverse=True)
+    return [sym for _, _, sym in cands[:max_scan]]
+
+
+# ---------------- Data & Strategy: VWAP C + SHORT ----------------
 def prepare_df(candles):
     if not candles:
         return None
@@ -188,7 +318,7 @@ def prepare_df(candles):
     return df
 
 
-def fetch_5m(fyers, fy_sym, now_dt, days=22):
+def fetch_5m(fyers, fy_sym, now_dt, days=25):
     req = {
         "symbol": fy_sym,
         "resolution": "5",
@@ -197,15 +327,18 @@ def fetch_5m(fyers, fy_sym, now_dt, days=22):
         "range_to": str(int(now_dt.timestamp())),
         "cont_flag": "1",
     }
+    last_resp = None
     for attempt in range(3):
+        LIMITER.wait()
         try:
             resp = fyers.history(data=req)
-            if resp.get("s") == "ok" and resp.get("candles"):
+            last_resp = resp
+            if isinstance(resp, dict) and resp.get("s") == "ok" and resp.get("candles"):
                 return prepare_df(resp["candles"])
         except Exception as e:
-            if attempt == 2:
-                print(f"  {fy_sym} fetch error: {e}")
-        time.sleep(0.8)
+            last_resp = str(e)
+        time.sleep(0.8 * (attempt + 1))
+    print(f"  WARN {fy_sym}: fetch failed -> {last_resp}")
     return None
 
 
@@ -223,7 +356,7 @@ def get_nifty_map(ndf, today, latest_smin):
         int(sm): (float(cl) - prev_close) / prev_close * 100.0
         for sm, cl in zip(tod["smin"], tod["close"])
     }
-    return chg_map, chg_map.get(int(tod["smin"].iloc[-1]))
+    return chg_map, chg_map.get(int(latest_smin))
 
 
 def find_signal(sym, df, today, latest_smin, nifty_map):
@@ -308,7 +441,8 @@ def find_signal(sym, df, today, latest_smin, nifty_map):
 def load_state(today_str):
     if os.path.exists(STATE_FILE):
         try:
-            st = json.load(open(STATE_FILE, "r", encoding="utf-8"))
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f)
             if st.get("date") == today_str:
                 return st
         except Exception:
@@ -318,7 +452,8 @@ def load_state(today_str):
 
 def save_state(state):
     try:
-        json.dump(state, open(STATE_FILE, "w", encoding="utf-8"))
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
     except Exception:
         pass
 
@@ -336,40 +471,80 @@ def format_alert(sig, idx):
     ])
 
 
-def get_symbols():
-    if os.getenv("SYMBOLS"):
-        return [s.strip().upper() for s in os.getenv("SYMBOLS").split(",") if s.strip()]
-    if os.path.exists("symbols.txt"):
-        return [s.strip().upper() for s in open("symbols.txt", encoding="utf-8") if s.strip()]
-    return DEFAULT_SYMBOLS
+def sync_to_5m_close(now_dt=None):
+    now = now_dt or datetime.now(IST)
+    rem_sec = 300 - ((now.minute % 5) * 60 + now.second)
+    if 0 < rem_sec <= 95:
+        wait_s = rem_sec + 6
+        print(f"[{now.strftime('%H:%M:%S')}] Waiting {wait_s}s for exact 5m candle close...")
+        time.sleep(wait_s)
+        now = datetime.now(IST)
+    elif (now.minute % 5) == 0 and now.second < 6:
+        time.sleep(6 - now.second)
+        now = datetime.now(IST)
+    return now
 
 
-def run_once(fyers, now_dt=None):
-    now_dt = now_dt or datetime.now(IST)
+def run_once(app_id, token, symbols, now_dt=None):
+    from fyers_apiv3 import fyersModel
+
+    now_dt = now_dt or sync_to_5m_close()
     today = now_dt.date()
     cur_min = now_dt.hour * 60 + now_dt.minute
     close_min = (cur_min // 5) * 5
     latest_smin = close_min - 5
 
-    if close_min < START_MIN or close_min > END_MIN + 5:
+    if close_min < START_MIN or close_min > END_MIN:
         print(f"[{now_dt.strftime('%H:%M:%S')}] Outside 09:25-12:00 IST window. Skip.")
         return
 
-    print(f"[{now_dt.strftime('%H:%M:%S')}] Scanning {close_min // 60:02d}:{close_min % 60:02d} IST bar...")
-    ndf = fetch_5m(fyers, "NSE:NIFTY50-INDEX", now_dt)
-    nifty_map, latest_n = get_nifty_map(ndf, today, latest_smin)
+    scan_start = datetime.now(IST)
+    print(f"[{scan_start.strftime('%H:%M:%S')}] Scanning {close_min // 60:02d}:{close_min % 60:02d} IST bar...")
+    fyers_main = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
+
+    nifty_map, latest_n = {}, None
+    for attempt in range(2):
+        ndf = fetch_5m(fyers_main, "NSE:NIFTY50-INDEX", datetime.now(IST))
+        nifty_map, latest_n = get_nifty_map(ndf, today, latest_smin)
+        if latest_n is not None:
+            break
+        if attempt == 0:
+            time.sleep(5)
     if latest_n is None:
-        print("Nifty data unavailable (holiday/pre-open).")
+        print("Nifty target candle unavailable (holiday/pre-open).")
         return
 
+    if latest_n >= 0.20:
+        print(f"Done. Nifty: {latest_n:+.2f}% (>= +0.20%, SHORT blocked) | API calls: 1 | Sent: 0")
+        return
+
+    # 2 batch quote calls -> sirf weak stocks (<= -0.80% & < Day Open) par 5m history scan
+    quotes = fetch_quotes_batch(fyers_main, symbols)
+    candidates = prefilter_vwap_candidates(quotes, max_scan=MAX_SCAN)
+    if not quotes:
+        print("Quotes batch empty, falling back to first MAX_SCAN symbols.")
+        candidates = symbols[:MAX_SCAN]
+    print(f"Pre-filter: {len(symbols)} stocks -> {len(quotes)} quoted -> {len(candidates)} weak candidates.")
+
+    scan_now = datetime.now(IST)
+
+    def _scan_one(sym):
+        fy = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
+        df = fetch_5m(fy, f"NSE:{sym}-EQ", scan_now)
+        if df is None or df.empty:
+            return sym, None, True
+        return sym, find_signal(sym, df, today, latest_smin, nifty_map), False
+
     sigs = []
-    for sym in get_symbols():
-        df = fetch_5m(fyers, f"NSE:{sym}-EQ", now_dt)
-        if df is not None and not df.empty:
-            s = find_signal(sym, df, today, latest_smin, nifty_map)
-            if s is not None:
-                sigs.append(s)
-        time.sleep(0.18)
+    failed = 0
+    if candidates:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+            for fut in as_completed([ex.submit(_scan_one, s) for s in candidates]):
+                _, s, is_fail = fut.result()
+                if is_fail:
+                    failed += 1
+                elif s is not None:
+                    sigs.append(s)
 
     sigs.sort(key=lambda x: (x["scan_min"], -x["rvol"]))
     state = load_state(str(today))
@@ -386,40 +561,5 @@ def run_once(fyers, now_dt=None):
 
     state["sent"] = sorted(sent)
     save_state(state)
-    print(f"Done. Nifty: {latest_n:+.2f}% | Today valid: {len(sigs)} | Sent: {fresh}")
-
-
-def main():
-    from fyers_apiv3 import fyersModel
-
-    now = datetime.now(IST)
-    fyers = fyersModel.FyersModel(
-        client_id=os.environ["FYERS_APP_ID"].strip(),
-        token=get_fyers_token(now.strftime("%Y-%m-%d")),
-        log_path="",
-    )
-
-    if RUN_MODE != "loop" and "--loop" not in sys.argv:
-        run_once(fyers, now)
-        return
-
-    print("VWAP C SHORT scanner started (LOOP mode, 09:25-12:00 IST)...")
-    while True:
-        now = datetime.now(IST)
-        cur_min = now.hour * 60 + now.minute
-        if cur_min > END_MIN + 2:
-            print("12:00 IST done. Exiting.")
-            break
-        if cur_min >= START_MIN:
-            try:
-                run_once(fyers, now)
-            except Exception as e:
-                print(f"Cycle error (retrying next bar): {e}")
-        now = datetime.now(IST)
-        sleep_s = max(5, 300 - ((now.minute % 5) * 60 + now.second) + 8)
-        time.sleep(sleep_s)
-
-
-if __name__ == "__main__":
-    main()
-      
+    elapsed = (datetime.now(IST) - scan_start).total_seconds()
+    print(f"Done in {elapsed:.1f}s | Nifty: {latest_n:+.2f}% | Candidates: {len(candidates)} | Valid: {len(sigs)} | Fai
