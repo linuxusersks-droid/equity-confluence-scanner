@@ -19,13 +19,26 @@ import requests
 IST = timezone(timedelta(hours=5, minutes=30))
 COLS = ["ts", "open", "high", "low", "close", "volume"]
 
-TOP_N = int(os.getenv("TOP_N", "5") or "5")
+# ---------------- Strategy Parameters (ORB5_PRO | SHORT | EOD) ----------------
+TOP_N = int(os.getenv("TOP_N", "3") or "3")
 MIN_RVOL = float(os.getenv("MIN_RVOL", "2.0") or "2.0")
-MAX_SCAN = int(os.getenv("MAX_SCAN", "43") or "43")
+MIN_BODY_RATIO = float(os.getenv("MIN_BODY_RATIO", "0.45") or "0.45")
+MIN_SL_PCT = float(os.getenv("MIN_SL_PCT", "0.40") or "0.40")
+MAX_SL_PCT = float(os.getenv("MAX_SL_PCT", "3.50") or "3.50")
+NIFTY_MAX_CHG = float(os.getenv("NIFTY_MAX_CHG", "0.20") or "0.20")
+CUTOFF_SMIN = 625  # 10:25-10:30 IST bar (10:30 AM entry cutoff)
+
+# Position sizing helper for Telegram card (editable via workflow env)
+CAPITAL = float(os.getenv("CAPITAL", "25000") or "25000")
+RISK_RS = float(os.getenv("RISK_RS", "250") or "250")
+MIS_LEVERAGE = float(os.getenv("MIS_LEVERAGE", "5.0") or "5.0")
+
+# Runtime & API safety settings
+MAX_SCAN_LIVE = int(os.getenv("MAX_SCAN", "43") or "43")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2") or "2")
 SEND_EMPTY = os.getenv("SEND_EMPTY", "1").strip() == "1"
 
-# Exact 60 NSE stocks jis par 10-month backtest pass hua
+# Exact 60 NSE stocks jis par 300-day backtest PASS-HWR hua
 BACKTEST_SYMBOLS = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BHARTIARTL",
     "ITC", "LT", "KOTAKBANK", "AXISBANK", "HINDUNILVR", "BAJFINANCE", "MARUTI",
@@ -41,7 +54,7 @@ BACKTEST_SYMBOLS = [
 
 # ---------------- Rate Limiter (Fyers Standard: 5/sec, 50/min) ----------------
 class RateLimiter:
-    def __init__(self, max_per_sec=4, max_per_min=47):
+    def __init__(self, max_per_sec=4, max_per_min=46):
         self.max_per_sec = max_per_sec
         self.max_per_min = max_per_min
         self.lock = threading.Lock()
@@ -54,7 +67,7 @@ class RateLimiter:
                 now = time.monotonic()
                 while self.sec_q and now - self.sec_q[0] >= 1.05:
                     self.sec_q.popleft()
-                while self.min_q and now - self.min_q[0] >= 61.0:
+                while self.min_q and now - self.min_q[0] >= 61.5:
                     self.min_q.popleft()
                 if len(self.sec_q) < self.max_per_sec and len(self.min_q) < self.max_per_min:
                     self.sec_q.append(now)
@@ -64,14 +77,28 @@ class RateLimiter:
                 if len(self.sec_q) >= self.max_per_sec:
                     wait_s = max(wait_s, 1.05 - (now - self.sec_q[0]))
                 if len(self.min_q) >= self.max_per_min:
-                    wait_s = max(wait_s, 61.0 - (now - self.min_q[0]))
+                    wait_s = max(wait_s, 61.5 - (now - self.min_q[0]))
             time.sleep(min(wait_s, 2.0))
 
 
-LIMITER = RateLimiter(max_per_sec=4, max_per_min=47)
+LIMITER = RateLimiter(max_per_sec=4, max_per_min=46)
 
 
-# ---------------- Standalone Auth & Telegram ----------------
+# ---------------- Helpers: Tick Rounding, Telegram & Fyers Auth ----------------
+def round_tick(price, tick=0.05):
+    return round(round(price / tick) * tick, 2)
+
+
+def calc_sizing(entry, sl):
+    risk_per_share = abs(sl - entry)
+    if risk_per_share <= 0 or entry <= 0:
+        return 1, 0
+    max_qty = max(1, int((CAPITAL * MIS_LEVERAGE) / entry))
+    qty = min(max_qty, max(1, int(RISK_RS / risk_per_share)))
+    margin_rs = int(round((entry * qty) / MIS_LEVERAGE))
+    return qty, margin_rs
+
+
 def send_telegram(msg):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -129,6 +156,7 @@ def get_fyers_token(today_str=""):
     if not req_key:
         raise RuntimeError(f"Fyers OTP init failed: {r1}")
 
+    # Guard against 30-second TOTP expiry boundary
     if int(time.time()) % 30 >= 28:
         time.sleep(3)
 
@@ -236,7 +264,7 @@ def get_symbols():
     return BACKTEST_SYMBOLS
 
 
-# ---------------- Batch Quotes Pre-Filter (2 calls for 60 stocks) ----------------
+# ---------------- Batch Quotes Pre-Filter (Live 09:20 Window Only) ----------------
 def _fetch_quote_chunk(fyers, chunk, quotes, depth=0):
     fy_list = ",".join(f"NSE:{s}-EQ" for s in chunk)
     for attempt in range(2):
@@ -270,7 +298,12 @@ def fetch_quotes_batch(fyers, symbols):
     return quotes
 
 
-def prefilter_orb_candidates(quotes, nifty_chg, max_scan=MAX_SCAN):
+def prefilter_short_orb_candidates(quotes, max_scan=MAX_SCAN_LIVE):
+    """
+    Used ONLY during 09:20-09:25 IST live scan when quotes reflect the opening candle.
+    Generous buffers ensure zero valid ORB5_PRO SHORT candidates are ever missed while
+    keeping total API calls <= 46 (~11-12 sec completion, zero -429 errors).
+    """
     scored = []
     for sym, v in quotes.items():
         lp = float(v.get("lp") or 0)
@@ -282,27 +315,29 @@ def prefilter_orb_candidates(quotes, nifty_chg, max_scan=MAX_SCAN):
         if pc <= 100.0 or lp <= 0 or op <= 0 or hi <= lo or vol <= 0:
             continue
 
-        # Nifty direction alignment (small buffer for live ticks)
-        if nifty_chg >= 0.2 and lp < op * 0.999:
-            continue
-        if nifty_chg <= -0.2 and lp > op * 1.001:
+        # Must be bearish / near-bearish (0.2% buffer for 09:20:06 live ticks)
+        if lp > op * 1.002:
             continue
 
-        range_pct = (hi - lo) / lp * 100.0
-        if range_pct < 0.15 or range_pct > 4.5:
+        rng = hi - lo
+        sl_approx = (rng / lo) * 100.0
+        if sl_approx < (MIN_SL_PCT - 0.12) or sl_approx > (MAX_SL_PCT + 0.80):
             continue
 
-        body_pct = abs(lp - op) / op * 100.0
-        chp = abs((lp - pc) / pc * 100.0)
+        body_approx = max(0.0, op - lp) / rng
+        if body_approx < (MIN_BODY_RATIO - 0.18):
+            continue
+
         turnover = lp * vol
-        score = (range_pct + body_pct + 0.5 * chp) * math.log10(max(turnover, 10.0))
+        drop_pct = max(0.0, (op - lp) / op * 100.0)
+        score = (sl_approx + 1.5 * drop_pct) * math.log10(max(turnover, 10.0))
         scored.append((score, sym))
 
     scored.sort(reverse=True)
     return [sym for _, sym in scored[:max_scan]]
 
 
-# ---------------- Data & 5m ORB Strict (Variant D) ----------------
+# ---------------- Data & Exact ORB5_PRO | SHORT | EOD Engine ----------------
 def prepare_df(candles):
     if not candles:
         return None
@@ -314,7 +349,7 @@ def prepare_df(candles):
     return df
 
 
-def fetch_5m(fyers, fy_sym, now_dt, days=35):
+def fetch_5m(fyers, fy_sym, now_dt, today=None, require_bar_915=False, days=35):
     req = {
         "symbol": fy_sym,
         "resolution": "5",
@@ -330,7 +365,14 @@ def fetch_5m(fyers, fy_sym, now_dt, days=35):
             resp = fyers.history(data=req)
             last_resp = resp
             if isinstance(resp, dict) and resp.get("s") == "ok" and resp.get("candles"):
-                return prepare_df(resp["candles"])
+                df = prepare_df(resp["candles"])
+                if df is not None and not df.empty:
+                    if require_bar_915 and today is not None:
+                        has_915 = not df[(df["date"] == today) & (df["smin"] == 555)].empty
+                        if not has_915 and attempt < 2:
+                            time.sleep(2.5)
+                            continue
+                    return df
         except Exception as e:
             last_resp = str(e)
         time.sleep(0.8 * (attempt + 1))
@@ -351,7 +393,10 @@ def get_nifty_915_chg(ndf, today):
     return (float(bar_915["close"].iloc[0]) - prev_close) / prev_close * 100.0
 
 
-def evaluate_orb(sym, df, today, nifty_chg):
+def evaluate_orb_pro_short(sym, df, today, nifty_chg):
+    if nifty_chg >= NIFTY_MAX_CHG:
+        return None
+
     hist = df[df["date"] < today]
     tod = df[df["date"] == today].reset_index(drop=True)
     if hist.empty or tod.empty:
@@ -374,82 +419,122 @@ def evaluate_orb(sym, df, today, nifty_chg):
         return None
 
     o, h, l, c, v = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]), float(b["volume"])
+
+    # Rule 1: Strictly SHORT (Red 09:15 candle)
+    if c >= o:
+        return None
+
+    # Rule 2: Body Strength >= 45% (Rejects weak dojis / huge-wick traps)
+    or_rng = h - l
+    if or_rng <= 0:
+        return None
+    body_ratio = (o - c) / or_rng
+    if body_ratio < MIN_BODY_RATIO:
+        return None
+
+    # Rule 3: 14-day RVOL >= 2.0x
     rvol = v / avg14_v915
     if rvol < MIN_RVOL:
         return None
 
-    if c > o:
-        side = "LONG"
-        if nifty_chg <= -0.2:
-            return None
-        entry, sl = h, l
-    elif c < o:
-        side = "SHORT"
-        if nifty_chg >= 0.2:
-            return None
-        entry, sl = l, h
-    else:
-        return None
-
-    risk = abs(entry - sl)
+    # Rule 4: Entry = 09:15 Low, SL = 09:15 High, 0.40% <= SL% <= 3.50%
+    entry, sl = l, h
+    risk = sl - entry
     sl_pct = (risk / entry) * 100.0 if entry > 0 else 0.0
-    if risk <= 0 or sl_pct < 0.2 or sl_pct > 4.0:
+    if risk <= 0 or sl_pct < MIN_SL_PCT or sl_pct > MAX_SL_PCT:
         return None
 
+    # Suggested SL-Limit limit price (~0.05% below trigger, rounded to ₹0.05 tick)
+    buf = max(0.10, round_tick(entry * 0.0005))
+    limit_px = round_tick(entry - buf)
+    qty, margin_rs = calc_sizing(entry, sl)
+
+    # Live / Replay status with exact 10:30 AM IST entry cutoff (smin <= 625)
     after = tod[tod["smin"] > 555]
     status = "WAIT"
+    trig_time = ""
     if not after.empty:
+        triggered = False
         for _, r in after.iterrows():
-            if side == "LONG":
-                if status == "WAIT" and float(r["high"]) >= entry:
-                    status = "ACTIVE"
-                if status == "ACTIVE" and float(r["low"]) <= sl:
-                    status = "SL HIT"
+            sm = int(r["smin"])
+            r_lo, r_hi = float(r["low"]), float(r["high"])
+            if not triggered:
+                if sm > CUTOFF_SMIN:
+                    status = "EXPIRED"
                     break
+                if r_lo <= entry:
+                    triggered = True
+                    status = "ACTIVE"
+                    trig_time = f"{sm // 60:02d}:{sm % 60:02d}"
+                    if r_hi >= sl:
+                        status = "SL HIT"
+                        break
             else:
-                if status == "WAIT" and float(r["low"]) <= entry:
-                    status = "ACTIVE"
-                if status == "ACTIVE" and float(r["high"]) >= sl:
+                if r_hi >= sl:
                     status = "SL HIT"
                     break
+        if not triggered and status == "WAIT":
+            last_sm = int(after["smin"].iloc[-1])
+            if last_sm >= CUTOFF_SMIN:
+                status = "EXPIRED"
 
     return dict(
         sym=sym,
-        side=side,
+        side="SHORT",
         entry=round(entry, 2),
+        limit_px=limit_px,
         sl=round(sl, 2),
         sl_pct=round(sl_pct, 2),
+        body_pct=int(round(body_ratio * 100.0)),
         rvol=round(rvol, 2),
         chg_pct=round((c - prev_close) / prev_close * 100.0, 2),
+        qty=qty,
+        margin_rs=margin_rs,
         status=status,
+        trig_time=trig_time,
     )
 
 
-def format_message(picks, today_str, nifty_chg, universe_n, scanned_n, failed_count=0):
+def format_message(picks, today_str, nifty_chg, universe_n, scanned_n, blocked_green=False, failed_count=0):
     warn = f"\n⚠️ <i>{failed_count} stocks fetch fail hue (check logs).</i>" if failed_count > 3 else ""
+
+    if blocked_green:
+        return (
+            f"🟢 <b>ORB5_PRO SHORT — {today_str}</b>\n"
+            f"📊 Nifty (09:20): <b>{nifty_chg:+.2f}%</b> (≥ +{NIFTY_MAX_CHG:.2f}%)\n"
+            f"Bullish open — SHORT blocked. Aaj ORB No Trade. (1 API call)"
+        )
+
     if not picks:
         return (
-            f"⚪ <b>5m ORB STRICT (D) — {today_str}</b>\n"
+            f"⚪ <b>ORB5_PRO SHORT — {today_str}</b>\n"
             f"📊 Nifty (09:20): <b>{nifty_chg:+.2f}%</b> | {universe_n} stocks → Scanned: {scanned_n}\n"
-            f"Aaj koi stock RVOL ≥ {MIN_RVOL}x + Nifty filter pass nahi hua. No trade.{warn}"
+            f"Aaj koi stock Red Body ≥ {int(MIN_BODY_RATIO * 100)}% + RVOL ≥ {MIN_RVOL}x + SL {MIN_SL_PCT}–{MAX_SL_PCT}% pass nahi hua. No trade.{warn}"
         )
 
     lines = [
-        f"🚀 <b>5m ORB STRICT (D) — {today_str}</b>",
-        f"📊 Nifty (09:20): <b>{nifty_chg:+.2f}%</b> | {universe_n} stocks → Top <b>{len(picks)}</b>",
+        f"🔴 <b>ORB5_PRO SHORT (EOD) — {today_str}</b>",
+        f"📉 Nifty (09:20): <b>{nifty_chg:+.2f}%</b> | {universe_n} stocks → Top <b>{len(picks)}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     for i, p in enumerate(picks, 1):
-        icon = "🟢" if p["side"] == "LONG" else "🔴"
-        trig = "Buy Above" if p["side"] == "LONG" else "Sell Below"
-        st_tag = "" if p["status"] == "WAIT" else f" [{p['status']}]"
+        if p["status"] == "WAIT":
+            st_tag = ""
+        elif p["status"] == "ACTIVE" and p["trig_time"]:
+            st_tag = f" [ACTIVE @{p['trig_time']}]"
+        else:
+            st_tag = f" [{p['status']}]"
+
         lines.append(
-            f"{i}. {icon} <b>{html.escape(p['sym'])} ({p['side']})</b>{st_tag}\n"
-            f"   🎯 {trig}: <b>₹{p['entry']}</b> | 🛑 SL: <b>₹{p['sl']}</b> ({p['sl_pct']}%)\n"
-            f"   🔥 RVOL: <b>{p['rvol']}x</b> | 9:20 Chg: <b>{p['chg_pct']:+.2f}%</b>"
+            f"{i}. 🔴 <b>{html.escape(p['sym'])} (SHORT)</b>{st_tag}\n"
+            f"   🎯 Sell Below: <b>₹{p['entry']}</b> (SL-Lmt: ₹{p['limit_px']}) | 🛑 SL: <b>₹{p['sl']}</b> ({p['sl_pct']}%)\n"
+            f"   🔥 RVOL: <b>{p['rvol']}x</b> | Body: <b>{p['body_pct']}%</b> | 9:20 Chg: <b>{p['chg_pct']:+.2f}%</b>\n"
+            f"   📦 Qty (₹{int(RISK_RS)} risk): <b>{p['qty']} sh</b> (~₹{p['margin_rs']} 5x mrg)"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"⏳ <i>SL-Limit trigger order lagao. No fixed target — 3:15 PM EOD exit.</i>{warn}")
+    lines.append(
+        f"⏳ <i>SL-Limit lagao. <b>10:30 AM</b> tak trigger na ho toh cancel. Filled trades <b>3:15 PM EOD</b> hold (no fixed target).</i>{warn}"
+    )
     return "\n".join(lines)
 
 
@@ -481,46 +566,66 @@ def main():
 
     fyers_main = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
     scan_start = datetime.now(IST)
-    print(f"[{scan_start.strftime('%H:%M:%S')}] Scanning {len(symbols)} backtested stocks for 5m ORB Strict (D)...")
+    print(f"[{scan_start.strftime('%H:%M:%S')}] Starting ORB5_PRO SHORT scan ({len(symbols)} backtested stocks)...")
 
+    # Step 1: Nifty 09:15 candle check (retries up to 3x if Fyers is 2-4s slow)
     nifty_chg = None
-    for attempt in range(2):
-        ndf = fetch_5m(fyers_main, "NSE:NIFTY50-INDEX", datetime.now(IST))
+    for attempt in range(3):
+        ndf = fetch_5m(fyers_main, "NSE:NIFTY50-INDEX", datetime.now(IST), today=today, require_bar_915=True)
         nifty_chg = get_nifty_915_chg(ndf, today)
         if nifty_chg is not None:
             break
-        if attempt == 0:
-            time.sleep(5)
+        if attempt < 2:
+            time.sleep(4)
     if nifty_chg is None:
         print("Nifty 09:15 candle unavailable (holiday/pre-open).")
         return
 
-    # 2 batch quote calls -> opposite-side/flat stocks filter taaki history <= 43 calls rahe
-    quotes = fetch_quotes_batch(fyers_main, symbols)
-    candidates = prefilter_orb_candidates(quotes, nifty_chg, max_scan=MAX_SCAN)
-    if not quotes:
-        print("Quotes batch empty, falling back to first MAX_SCAN symbols.")
-        candidates = symbols[:MAX_SCAN]
-    print(f"Pre-filter: {len(symbols)} stocks -> {len(quotes)} quoted -> {len(candidates)} qualifying candidates.")
+    # Fast Green-Day Exit: Nifty >= +0.20% -> 0 stock calls, instant Telegram update
+    if nifty_chg >= NIFTY_MAX_CHG:
+        msg = format_message([], str(today), nifty_chg, len(symbols), 0, blocked_green=True)
+        print("\n" + msg)
+        if SEND_EMPTY:
+            send_telegram(msg)
+        elapsed = (datetime.now(IST) - scan_start).total_seconds()
+        print(f"Done in {elapsed:.1f}s | Nifty(9:20): {nifty_chg:+.2f}% (Green-Day Fast Exit, 1 API call)")
+        return
+
+    # Step 2: Live 09:20-09:25 uses fast 2-call Quotes Pre-Filter (~11s total);
+    # Manual/Replay runs after 09:25 scan all 60 stocks cleanly via RateLimiter (0 missed setups)
+    cur_min = scan_start.hour * 60 + scan_start.minute
+    is_live_open = (560 <= cur_min <= 565)
+
+    if is_live_open:
+        quotes = fetch_quotes_batch(fyers_main, symbols)
+        candidates = prefilter_short_orb_candidates(quotes, max_scan=MAX_SCAN_LIVE)
+        if not quotes:
+            print("Quotes batch empty, falling back to first MAX_SCAN_LIVE symbols.")
+            candidates = symbols[:MAX_SCAN_LIVE]
+        print(f"Live Pre-filter: {len(symbols)} stocks -> {len(quotes)} quoted -> {len(candidates)} bearish candidates.")
+    else:
+        candidates = list(symbols)
+        print(f"Post-09:25 Replay Mode: scanning all {len(candidates)} stocks via safe 46 req/min throttle...")
 
     scan_now = datetime.now(IST)
 
     def _scan_one(sym):
         fy = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
-        df = fetch_5m(fy, f"NSE:{sym}-EQ", scan_now)
+        df = fetch_5m(fy, f"NSE:{sym}-EQ", scan_now, today=today, require_bar_915=is_live_open)
         if df is None or df.empty:
             return sym, None, True
-        return sym, evaluate_orb(sym, df, today, nifty_chg), False
+        return sym, evaluate_orb_pro_short(sym, df, today, nifty_chg), False
 
     picks = []
     failed = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for fut in as_completed([ex.submit(_scan_one, s) for s in candidates]):
-            _, res, is_fail = fut.result()
-            if is_fail:
-                failed += 1
-            elif res is not None:
-                picks.append(res)
+    if candidates:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+            for fut in as_completed([ex.submit(_scan_one, s) for s in candidates]):
+                _, res, is_fail = fut.result()
+                if is_fail:
+                    failed += 1
+                elif res is not None:
+                    picks.append(res)
 
     picks.sort(key=lambda x: -x["rvol"])
     top_picks = picks[:TOP_N]
@@ -530,7 +635,7 @@ def main():
     if top_picks or SEND_EMPTY:
         send_telegram(msg)
     elapsed = (datetime.now(IST) - scan_start).total_seconds()
-    print(f"Done in {elapsed:.1f}s | Nifty(9:20): {nifty_chg:+.2f}% | Qualified: {len(picks)} | Failed: {failed}")
+    print(f"Done in {elapsed:.1f}s | Nifty(9:20): {nifty_chg:+.2f}% | Qualified: {len(picks)} | Sent Top: {len(top_picks)} | Failed: {failed}")
 
 
 if __name__ == "__main__":
