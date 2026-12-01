@@ -1,4 +1,5 @@
 fyers-apiv3
 pyotp
 pandas
+numpy
 requests
