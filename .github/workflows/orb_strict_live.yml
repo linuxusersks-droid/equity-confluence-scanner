@@ -1,32 +1,20 @@
-name: ORB Strict Live
+name: ORB5_PRO SHORT Live
 
 on:
-  workflow_dispatch:      # cron-job.org se 09:18:30 IST par trigger karo (best)
-    inputs:
-      test:
-        description: 'Test mode (time/weekend guard ignore): true/false'
-        required: false
-        default: 'false'
-  schedule:
-    - cron: '49 3 * * 1-5'   # 09:19 IST backup (GitHub aksar late chalata hai)
+  workflow_dispatch:
 
 jobs:
-  orb:
+  scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install Dependencies
-        run: pip install fyers-apiv3 pyotp pandas numpy requests
-
-      - name: Run ORB Strict
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - name: Run ORB5_PRO SHORT Scanner
         env:
           FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
           FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
@@ -35,5 +23,14 @@ jobs:
           FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          ORB_TEST: ${{ inputs.test }}
+          TOP_N: '3'
+          MIN_RVOL: '2.0'
+          MIN_BODY_RATIO: '0.45'
+          MIN_SL_PCT: '0.40'
+          MAX_SL_PCT: '3.50'
+          NIFTY_MAX_CHG: '0.20'
+          MAX_WORKERS: '2'
+          CAPITAL: '25000'
+          RISK_RS: '250'
+          SEND_EMPTY: '1'
         run: python orb_strict_live.py
