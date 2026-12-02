@@ -25,7 +25,7 @@ MIN_BODY = float(os.getenv("MIN_BODY", "0.45") or "0.45")
 MIN_SL_PCT = float(os.getenv("MIN_SL_PCT", "0.75") or "0.75")
 MAX_SL_PCT = float(os.getenv("MAX_SL_PCT", "3.50") or "3.50")
 MAX_TRADES = int(os.getenv("MAX_TRADES", "3") or "3")
-LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "35") or "35")
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "40") or "40")
 SEND_TG = os.getenv("SEND_TG", "1").strip() == "1"
 
 UNIVERSE_60 = [
@@ -41,13 +41,29 @@ UNIVERSE_60 = [
 ]
 
 
+def nse_tick_size(price):
+    p = float(price)
+    if p < 250.0:
+        return 0.01
+    if p < 1000.0:
+        return 0.05
+    if p < 2500.0:
+        return 0.10
+    if p < 10000.0:
+        return 0.50
+    if p < 20000.0:
+        return 1.00
+    return 5.00
+
+
 def tick_round(price, mode="nearest"):
-    val = float(price) * 20.0
+    tick = nse_tick_size(price)
+    units = float(price) / tick
     if mode == "up":
-        return round(math.ceil(val - 1e-9) / 20.0, 2)
+        return round(math.ceil(units - 1e-9) * tick, 2)
     if mode == "down":
-        return round(math.floor(val + 1e-9) / 20.0, 2)
-    return round(round(val) / 20.0, 2)
+        return round(math.floor(units + 1e-9) * tick, 2)
+    return round(round(units) * tick, 2)
 
 
 def send_telegram(msg):
@@ -117,7 +133,8 @@ def get_fyers_token():
 
     app_prefix = app_id.split("-")[0]
     app_type = app_id.split("-")[1] if "-" in app_id else "100"
-    redirs = [os.getenv("FYERS_REDIRECT_URI").strip()] if os.getenv("FYERS_REDIRECT_URI") else []
+    env_redir = os.getenv("FYERS_REDIRECT_URI", "").strip()
+    redirs = [env_redir] if env_redir else []
     redirs += [
         "https://trade.fyers.in/api-login/redirect-uri/index.html",
         "https://www.google.com", "https://www.google.com/",
@@ -209,7 +226,10 @@ def resolve_target_date_and_nifty(fyers, now_ist, is_scheduled):
             print(f"Waiting {wait_s:.1f}s for 09:25-09:30 candle close...")
             time.sleep(wait_s)
 
-    max_tries = 4 if (is_scheduled and now_ist.hour == 9 and 30 <= now_ist.minute <= 35) else 1
+    post_now = datetime.now(IST)
+    in_live_window = (post_now.weekday() < 5 and post_now.hour == 9 and 29 <= post_now.minute <= 38)
+    max_tries = 4 if (is_scheduled and in_live_window) else 1
+
     ndf = None
     for attempt in range(max_tries):
         cur_now = datetime.now(IST)
@@ -226,13 +246,19 @@ def resolve_target_date_and_nifty(fyers, now_ist, is_scheduled):
     if ndf is None:
         raise RuntimeError("Failed to fetch NSE:NIFTY50-INDEX 5m data from Fyers.")
 
+    # Exclude today if manually run before 09:30 AM IST (09:25 candle still forming)
+    check_now = datetime.now(IST)
+    today_ready = (check_now.hour > 9) or (check_now.hour == 9 and check_now.minute >= 30)
     valid_dates = sorted(ndf.loc[ndf["smin"] == 565, "date"].unique().tolist())
+    if not today_ready:
+        valid_dates = [d for d in valid_dates if d < today]
+
     if not valid_dates:
         raise RuntimeError("No completed 09:25 Nifty bars found in recent history.")
 
     if today in valid_dates:
         target_date = today
-        mode_tag = "LIVE 09:30 SCAN" if (now_ist.hour < 11) else f"TEST SCAN ({today})"
+        mode_tag = "LIVE 09:30 SCAN" if (check_now.hour < 11) else f"TEST SCAN ({today})"
     else:
         if is_scheduled:
             return None, None, None, "HOLIDAY"
@@ -332,7 +358,8 @@ def evaluate_stock(sym, df, target_date):
     if not (MIN_SL_PCT <= sl_pct <= MAX_SL_PCT):
         return None
 
-    limit_px = tick_round(entry + max(0.10, entry * 0.0005), "up")
+    tick = nse_tick_size(entry)
+    limit_px = tick_round(entry + max(tick, entry * 0.0005), "up")
     return dict(
         sym=sym,
         entry=entry,
@@ -354,9 +381,8 @@ def size_candidates(cands):
         rem_margin = max(0.0, CAPITAL - used_margin)
         max_qty = int((rem_margin * MIS_LEV) / item["entry"])
         if max_qty < 1:
-            qty = 0
-        else:
-            qty = min(max_qty, max(1, int(RISK_RS / risk_per_share)))
+            continue
+        qty = min(max_qty, max(1, int(RISK_RS / risk_per_share)))
         req_margin = (item["entry"] * qty) / MIS_LEV
         used_margin += req_margin
         out = dict(item)
@@ -371,7 +397,10 @@ def main():
     from fyers_apiv3 import fyersModel
 
     now_ist = datetime.now(IST)
-    is_scheduled = os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule"
+    is_scheduled = (
+        os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule"
+        or (now_ist.weekday() < 5 and now_ist.hour == 9 and 29 <= now_ist.minute <= 38)
+    )
 
     try:
         app_id = os.environ["FYERS_APP_ID"].strip()
@@ -400,10 +429,18 @@ def main():
         cands = []
         scanned = 0
         failed = 0
-        scan_now = datetime.now(IST)
+        now_scan = datetime.now(IST)
+        is_live_today = (target_date == now_scan.date()) and (now_scan.hour == 9 and now_scan.minute <= 35)
+
         for sym in UNIVERSE_60:
-            raw = fetch_5m(fyers, f"NSE:{sym}-EQ", scan_now, lookback_days=LOOKBACK_DAYS)
+            raw = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
             df = prepare_bars(raw)
+            if df is not None and is_live_today:
+                t_sub = df[df["date"] == target_date]
+                if t_sub.empty or not (t_sub["smin"] == 565).any():
+                    time.sleep(1.5)
+                    raw = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
+                    df = prepare_bars(raw)
             if df is None:
                 failed += 1
                 continue
