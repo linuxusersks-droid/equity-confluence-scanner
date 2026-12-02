@@ -517,4 +517,10 @@ def main():
                 x = p_rows[idx]
                 tg.append(
                     f"• <b>{x['plan']}</b>\n"
-                    f"  Net: <b>₹{x['net_rs']:+d}</b> ({x['ret_pct']:+.1f}%) | DD: ₹
+                    f"  Net: <b>₹{x['net_rs']:+d}</b> ({x['ret_pct']:+.1f}%) | DD: ₹{x['dd_rs']} ({x['dd_pct']}%) | Grn: {x['green']} | R/DD: <b>{x['ret_dd']}</b>"
+                )
+        send_telegram("\n".join(tg))
+
+
+if __name__ == "__main__":
+    main()
