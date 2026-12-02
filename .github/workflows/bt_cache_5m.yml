@@ -29,5 +29,4 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DAYS: '300'
-        run: python backtest_hb15m_long_and_combo.py
-
+        run: python backtest_nifty_bnf_options.py
