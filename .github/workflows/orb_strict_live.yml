@@ -31,6 +31,6 @@ jobs:
           NIFTY_MAX_CHG: '0.20'
           MAX_WORKERS: '2'
           CAPITAL: '25000'
-          RISK_RS: '250'
+          RISK_RS: '500'
           SEND_EMPTY: '1'
         run: python orb_strict_live.py
