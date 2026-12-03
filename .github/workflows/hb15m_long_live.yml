@@ -35,6 +35,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           CAPITAL: "27000"
-          RISK_RS: "500"
+          RISK_RS: "250"
           NF_MIN: "0.10"
         run: python hb15m_long_live.py
