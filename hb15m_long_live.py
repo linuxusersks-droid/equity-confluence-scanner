@@ -7,7 +7,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 import pandas as pd
 import pyotp
 import requests
@@ -26,6 +25,9 @@ MIN_SL_PCT = float(os.getenv("MIN_SL_PCT", "0.75") or "0.75")
 MAX_SL_PCT = float(os.getenv("MAX_SL_PCT", "3.50") or "3.50")
 MAX_TRADES = int(os.getenv("MAX_TRADES", "3") or "3")
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "40") or "40")
+REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.40") or "0.40")
+LATE_CUTOFF_MIN = int(os.getenv("LATE_CUTOFF_MIN", "590") or "590")  # 09:50 IST
+USE_LIVE_FUNDS = os.getenv("USE_LIVE_FUNDS", "1").strip() == "1"
 SEND_TG = os.getenv("SEND_TG", "1").strip() == "1"
 
 UNIVERSE_60 = [
@@ -40,14 +42,16 @@ UNIVERSE_60 = [
     "PERSISTENT", "COFORGE", "POLYCAB", "DIXON", "LUPIN", "TVSMOTOR", "CHOLAFIN",
 ]
 
+RATE_LIMIT_HITS = 0
+MAX_RATE_LIMIT_HITS = 2
+
 
 def nse_tick_size(price):
+    # Safe for both 0.01 and 0.05 ticks below ₹1,000, and exact NSE slabs above ₹1,000
     p = float(price)
-    if p < 250.0:
-        return 0.01
     if p < 1000.0:
         return 0.05
-    if p < 2500.0:
+    if p < 5000.0:
         return 0.10
     if p < 10000.0:
         return 0.50
@@ -64,6 +68,14 @@ def tick_round(price, mode="nearest"):
     if mode == "down":
         return round(math.floor(units + 1e-9) * tick, 2)
     return round(round(units) * tick, 2)
+
+
+def _is_rate_limited(resp):
+    if not isinstance(resp, dict):
+        return False
+    code = resp.get("code")
+    msg = str(resp.get("message") or "").lower()
+    return (code in (429, -429)) or ("rate limit" in msg) or ("too many" in msg)
 
 
 def send_telegram(msg):
@@ -134,12 +146,11 @@ def get_fyers_token():
     app_prefix = app_id.split("-")[0]
     app_type = app_id.split("-")[1] if "-" in app_id else "100"
     env_redir = os.getenv("FYERS_REDIRECT_URI", "").strip()
-    redirs = [env_redir] if env_redir else []
-    redirs += [
+    redirs = [env_redir] if env_redir else [
         "https://trade.fyers.in/api-login/redirect-uri/index.html",
-        "https://www.google.com", "https://www.google.com/",
-        "https://127.0.0.1:5000", "https://127.0.0.1", "https://fyers.in",
+        "https://www.google.com",
     ]
+
     auth_code, last_err = None, None
     for redir in redirs:
         try:
@@ -164,7 +175,7 @@ def get_fyers_token():
         except Exception as e:
             last_err = str(e)
     if not auth_code:
-        raise RuntimeError(f"Fyers auth_code failed: {last_err}")
+        raise RuntimeError(f"Fyers auth_code failed (set FYERS_REDIRECT_URI secret if custom): {last_err}")
 
     app_hash = hashlib.sha256(f"{app_id}:{secret_key}".encode()).hexdigest()
     r5 = _safe_json(
@@ -177,7 +188,52 @@ def get_fyers_token():
     return token
 
 
+def get_available_margin(fyers):
+    if not USE_LIVE_FUNDS:
+        return CAPITAL, False
+    try:
+        time.sleep(REQUEST_DELAY)
+        resp = fyers.funds()
+        if isinstance(resp, dict) and resp.get("s") == "ok":
+            for item in (resp.get("fund_limit") or []):
+                title = str(item.get("title") or "").strip().lower()
+                if item.get("id") == 10 or title == "available balance":
+                    avail = float(item.get("equityAmount") or 0.0)
+                    if avail >= 1000.0:
+                        return avail, True
+                    break
+    except Exception as e:
+        print(f"Live funds fetch skipped (using CAPITAL fallback): {e}")
+    return CAPITAL, False
+
+
+def fetch_ltps(fyers, syms):
+    if not syms or RATE_LIMIT_HITS >= MAX_RATE_LIMIT_HITS:
+        return {}
+    try:
+        time.sleep(REQUEST_DELAY)
+        fy_syms = ",".join(f"NSE:{s}-EQ" for s in syms)
+        resp = fyers.quotes(data={"symbols": fy_syms})
+        out = {}
+        if isinstance(resp, dict) and resp.get("s") == "ok":
+            for item in (resp.get("d") or []):
+                v = item.get("v") or {}
+                lp = v.get("lp")
+                n = str(item.get("n") or "")
+                if lp is not None and n.startswith("NSE:") and n.endswith("-EQ"):
+                    sym = n[4:-3]
+                    out[sym] = float(lp)
+        return out
+    except Exception as e:
+        print(f"LTP quotes fetch skipped: {e}")
+        return {}
+
+
 def fetch_5m(fyers, fy_sym, now_ist, lookback_days=LOOKBACK_DAYS):
+    global RATE_LIMIT_HITS
+    if RATE_LIMIT_HITS >= MAX_RATE_LIMIT_HITS:
+        return None, "rate_limit"
+
     start_dt = now_ist - timedelta(days=lookback_days)
     req = {
         "symbol": fy_sym,
@@ -187,21 +243,31 @@ def fetch_5m(fyers, fy_sym, now_ist, lookback_days=LOOKBACK_DAYS):
         "range_to": str(int(now_ist.timestamp())),
         "cont_flag": "1",
     }
-    for attempt in range(3):
-        time.sleep(0.28)
+    for attempt in range(2):
+        time.sleep(REQUEST_DELAY)
         try:
             resp = fyers.history(data=req)
             if isinstance(resp, dict) and resp.get("s") == "ok":
                 candles = resp.get("candles") or []
                 if not candles:
-                    return None
-                return pd.DataFrame(candles, columns=COLS).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+                    return None, "no_data"
+                df = pd.DataFrame(candles, columns=COLS).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+                return df, "ok"
             if isinstance(resp, dict) and resp.get("s") == "no_data":
-                return None
-        except Exception:
-            pass
-        time.sleep(0.8 * (attempt + 1))
-    return None
+                return None, "no_data"
+            if _is_rate_limited(resp):
+                RATE_LIMIT_HITS += 1
+                print(f"[429 RATE LIMIT #{RATE_LIMIT_HITS}] {fy_sym}: {resp}")
+                if RATE_LIMIT_HITS >= MAX_RATE_LIMIT_HITS:
+                    return None, "rate_limit"
+                time.sleep(6.0 * (attempt + 1))
+                continue
+            print(f"Fyers history non-ok for {fy_sym}: {resp}")
+        except Exception as e:
+            print(f"Fyers history error for {fy_sym}: {e}")
+        if attempt == 0:
+            time.sleep(1.5)
+    return None, "error"
 
 
 def prepare_bars(raw_df):
@@ -215,38 +281,39 @@ def prepare_bars(raw_df):
     return df if not df.empty else None
 
 
-def resolve_target_date_and_nifty(fyers, now_ist, is_scheduled):
-    today = now_ist.date()
+def resolve_target_date_and_nifty(fyers, is_scheduled):
+    cur = datetime.now(IST)
+    today = cur.date()
 
-    # Wait briefly if triggered right at 09:29:xx-09:30:12 IST so 09:25 candle finalizes
-    if now_ist.weekday() < 5 and now_ist.hour == 9 and (now_ist.minute == 29 or (now_ist.minute == 30 and now_ist.second < 12)):
-        target_t = now_ist.replace(hour=9, minute=30, second=12, microsecond=0)
-        wait_s = max(0.0, (target_t - now_ist).total_seconds())
+    # Wait until 09:30:15 IST using fresh clock (after Fyers token login)
+    if cur.weekday() < 5 and cur.hour == 9 and (28 <= cur.minute <= 29 or (cur.minute == 30 and cur.second < 15)):
+        target_t = cur.replace(hour=9, minute=30, second=15, microsecond=0)
+        wait_s = max(0.0, (target_t - cur).total_seconds())
         if wait_s > 0:
             print(f"Waiting {wait_s:.1f}s for 09:25-09:30 candle close...")
             time.sleep(wait_s)
 
     post_now = datetime.now(IST)
-    in_live_window = (post_now.weekday() < 5 and post_now.hour == 9 and 29 <= post_now.minute <= 38)
+    in_live_window = (post_now.weekday() < 5 and post_now.hour == 9 and 28 <= post_now.minute <= 38)
     max_tries = 4 if (is_scheduled and in_live_window) else 1
 
     ndf = None
     for attempt in range(max_tries):
-        cur_now = datetime.now(IST)
-        raw = fetch_5m(fyers, "NSE:NIFTY50-INDEX", cur_now, lookback_days=15)
+        raw, status = fetch_5m(fyers, "NSE:NIFTY50-INDEX", datetime.now(IST), lookback_days=15)
         ndf = prepare_bars(raw)
         if ndf is not None:
             today_bars = ndf[ndf["date"] == today]
             if not today_bars.empty and (today_bars["smin"] == 565).any():
                 break
+        if status == "rate_limit":
+            raise RuntimeError("Fyers rate limit hit while fetching NSE:NIFTY50-INDEX.")
         if attempt < max_tries - 1:
-            print(f"09:25 Nifty bar not ready yet (attempt {attempt + 1}/{max_tries}), retrying in 15s...")
-            time.sleep(15)
+            print(f"09:25 Nifty bar not ready yet (attempt {attempt + 1}/{max_tries}), retrying in 10s...")
+            time.sleep(10)
 
     if ndf is None:
         raise RuntimeError("Failed to fetch NSE:NIFTY50-INDEX 5m data from Fyers.")
 
-    # Exclude today if manually run before 09:30 AM IST (09:25 candle still forming)
     check_now = datetime.now(IST)
     today_ready = (check_now.hour > 9) or (check_now.hour == 9 and check_now.minute >= 30)
     valid_dates = sorted(ndf.loc[ndf["smin"] == 565, "date"].unique().tolist())
@@ -278,16 +345,17 @@ def resolve_target_date_and_nifty(fyers, now_ist, is_scheduled):
     return target_date, n_chg, n_0930, mode_tag
 
 
-def evaluate_stock(sym, df, target_date):
+def has_target_15m_bars(df, target_date):
     if df is None or df.empty:
+        return False
+    sub = df[(df["date"] == target_date) & (df["smin"].isin([555, 560, 565]))]
+    return set(sub["smin"].tolist()) == {555, 560, 565}
+
+
+def evaluate_stock(sym, df, target_date):
+    if not has_target_15m_bars(df, target_date):
         return None
-    tdf = df[df["date"] == target_date].sort_values("smin").reset_index(drop=True)
-    if tdf.empty or int(tdf["smin"].iloc[0]) != 555:
-        return None
-    matches = np.where(tdf["smin"].to_numpy(dtype=int) == 565)[0]
-    if len(matches) == 0:
-        return None
-    i_end = int(matches[0])
+    tdf = df[(df["date"] == target_date) & (df["smin"].isin([555, 560, 565]))].sort_values("smin").reset_index(drop=True)
 
     hist = df[df["date"] < target_date]
     if hist.empty:
@@ -319,23 +387,17 @@ def evaluate_stock(sym, df, target_date):
     if atr_pct < MIN_ATR_PCT:
         return None
 
-    v15_hist = hist[hist["smin"] <= 565].groupby("date")["volume"].sum().sort_index()
+    v15_hist = hist[hist["smin"].isin([555, 560, 565])].groupby("date")["volume"].sum().sort_index()
     if len(v15_hist) < 5:
         return None
     v15_avg = float(v15_hist.tail(14).mean())
     if pd.isna(v15_avg) or v15_avg <= 0:
         return None
 
-    o = tdf["open"].to_numpy(dtype=float)
-    h = tdf["high"].to_numpy(dtype=float)
-    l = tdf["low"].to_numpy(dtype=float)
-    c = tdf["close"].to_numpy(dtype=float)
-    v = tdf["volume"].to_numpy(dtype=float)
-
-    or_o = float(o[0])
-    or_c = float(c[i_end])
-    or_h = float(np.max(h[:i_end + 1]))
-    or_l = float(np.min(l[:i_end + 1]))
+    or_o = float(tdf["open"].iloc[0])
+    or_c = float(tdf["close"].iloc[-1])
+    or_h = float(tdf["high"].max())
+    or_l = float(tdf["low"].min())
     or_rng = or_h - or_l
     if or_rng <= 0 or or_c <= or_o:
         return None
@@ -344,7 +406,7 @@ def evaluate_stock(sym, df, target_date):
     if body_ratio < MIN_BODY:
         return None
 
-    rvol15 = float(np.sum(v[:i_end + 1])) / v15_avg
+    rvol15 = float(tdf["volume"].sum()) / v15_avg
     if rvol15 < MIN_RVOL15:
         return None
 
@@ -372,17 +434,36 @@ def evaluate_stock(sym, df, target_date):
     )
 
 
-def size_candidates(cands):
-    cands = sorted(cands, key=lambda x: -x["rvol15"])[:MAX_TRADES]
+def size_candidates(cands, avail_margin):
+    ranked = sorted(cands, key=lambda x: -x["rvol15"])
     used_margin = 0.0
     sized = []
-    for item in cands:
+    skipped = []
+
+    for item in ranked:
+        if len(sized) >= MAX_TRADES:
+            break
         risk_per_share = item["entry"] - item["sl"]
-        rem_margin = max(0.0, CAPITAL - used_margin)
+        if risk_per_share <= 0:
+            continue
+
+        raw_qty = int(RISK_RS / risk_per_share)
+        if raw_qty < 1:
+            if risk_per_share <= RISK_RS * 1.15:
+                ideal_qty = 1
+            else:
+                skipped.append(f"{item['sym']} (1-sh SL ₹{risk_per_share:.0f} > ₹{int(RISK_RS)})")
+                continue
+        else:
+            ideal_qty = raw_qty
+
+        rem_margin = max(0.0, avail_margin - used_margin)
         max_qty = int((rem_margin * MIS_LEV) / item["entry"])
         if max_qty < 1:
+            skipped.append(f"{item['sym']} (margin left ₹{int(rem_margin):,})")
             continue
-        qty = min(max_qty, max(1, int(RISK_RS / risk_per_share)))
+
+        qty = min(max_qty, ideal_qty)
         req_margin = (item["entry"] * qty) / MIS_LEV
         used_margin += req_margin
         out = dict(item)
@@ -390,26 +471,43 @@ def size_candidates(cands):
         out["req_margin"] = int(round(req_margin))
         out["max_risk"] = int(round(qty * risk_per_share))
         sized.append(out)
-    return sized
+
+    return sized, skipped
 
 
 def main():
     from fyers_apiv3 import fyersModel
 
-    now_ist = datetime.now(IST)
-    is_scheduled = (
-        os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule"
-        or (now_ist.weekday() < 5 and now_ist.hour == 9 and 29 <= now_ist.minute <= 38)
-    )
+    start_ist = datetime.now(IST)
+    gh_event = os.getenv("GITHUB_EVENT_NAME", "").strip()
+    start_smin = start_ist.hour * 60 + start_ist.minute
+    is_scheduled = (gh_event == "schedule") or (start_ist.weekday() < 5 and 568 <= start_smin <= 578)
+
+    if gh_event == "schedule" and start_ist.weekday() < 5 and start_smin > LATE_CUTOFF_MIN:
+        msg = (
+            f"⚠️ <b>HB_15M LONG — LATE RUN SKIPPED</b>\n"
+            f"🕒 Triggered at <code>{start_ist.strftime('%H:%M IST')}</code> (cutoff 09:50 IST).\n"
+            f"<i>Skipped to avoid stale 09:30 triggers.</i>"
+        )
+        print(msg)
+        send_telegram(msg)
+        return
 
     try:
         app_id = os.environ["FYERS_APP_ID"].strip()
         token = get_fyers_token()
         fyers = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
 
-        target_date, n_chg, n_0930, mode_tag = resolve_target_date_and_nifty(fyers, now_ist, is_scheduled)
+        target_date, n_chg, n_0930, mode_tag = resolve_target_date_and_nifty(fyers, is_scheduled)
         if mode_tag == "HOLIDAY":
-            print(f"[{now_ist.strftime('%Y-%m-%d %H:%M IST')}] NSE Holiday / No 09:25 Nifty candle today. Exiting cleanly.")
+            now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+            msg = (
+                f"⚠️ <b>HB_15M LONG — SCAN SKIPPED</b>\n"
+                f"🕒 <code>{now_str}</code>\n"
+                f"09:25 Nifty bar not available (NSE Holiday or Fyers feed lag)."
+            )
+            print(msg)
+            send_telegram(msg)
             return
 
         print(f"[{mode_tag}] Date: {target_date} | Nifty50 09:30: {n_0930:.2f} ({n_chg:+.2f}%) | Gate >= +{NF_MIN:.2f}%")
@@ -426,72 +524,28 @@ def main():
             send_telegram(msg)
             return
 
+        avail_margin, is_live_bal = get_available_margin(fyers)
+        bal_label = f"Live Avl ₹{int(avail_margin):,}" if is_live_bal else f"Cap ₹{int(avail_margin):,}"
+
+        total_universe = len(UNIVERSE_60)
         cands = []
         scanned = 0
-        failed = 0
+        missing_bar_syms = []
+        api_fail = 0
+        rate_aborted = False
+
         now_scan = datetime.now(IST)
-        is_live_today = (target_date == now_scan.date()) and (now_scan.hour == 9 and now_scan.minute <= 35)
+        is_live_today = (target_date == now_scan.date()) and (now_scan.hour == 9 and now_scan.minute <= 38)
 
         for sym in UNIVERSE_60:
-            raw = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
+            raw, status = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
+            if status == "rate_limit":
+                rate_aborted = True
+                api_fail += 1
+                break
             df = prepare_bars(raw)
-            if df is not None and is_live_today:
-                t_sub = df[df["date"] == target_date]
-                if t_sub.empty or not (t_sub["smin"] == 565).any():
-                    time.sleep(1.5)
-                    raw = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
-                    df = prepare_bars(raw)
             if df is None:
-                failed += 1
+                api_fail += 1
                 continue
-            scanned += 1
-            res = evaluate_stock(sym, df, target_date)
-            if res is not None:
-                cands.append(res)
-
-        print(f"Scanned {scanned}/60 stocks (failed={failed}) | Qualified: {len(cands)}")
-        picks = size_candidates(cands)
-
-        if not picks:
-            msg = (
-                f"🟢 <b>HB_15M LONG — {html.escape(mode_tag)}</b>\n"
-                f"📅 Date: <code>{target_date}</code>\n"
-                f"📊 Nifty 50 (09:30): <b>{n_0930:,.2f} ({n_chg:+.2f}%)</b> ✅\n"
-                f"🔎 Scanned: {scanned}/60 stocks\n"
-                f"⚪ <b>NO TRADE</b> — 0 High-Beta stocks passed (ATR% &gt;= {MIN_ATR_PCT}%, RVOL &gt;= {MIN_RVOL15}x, Body &gt;= {int(MIN_BODY*100)}%)."
-            )
-            send_telegram(msg)
-            return
-
-        lines = [
-            f"🚀 <b>HB_15M LONG (V10) — {html.escape(mode_tag)}</b>",
-            f"📅 Date: <code>{target_date}</code> | Nifty: <b>{n_chg:+.2f}%</b> ✅",
-            f"💰 Sizing: Risk <b>₹{int(RISK_RS)}</b> | Cap ₹{int(CAPITAL):,} (5x MIS)",
-            "━━━━━━━━━━━━━━━━━━━━",
-        ]
-        for idx, p in enumerate(picks, 1):
-            safe_sym = html.escape(p["sym"])
-            lines.append(
-                f"<b>{idx}. {safe_sym}</b> (RVOL <b>{p['rvol15']}x</b> | ATR {p['atr_pct']}% | Body {p['body_pct']}%)\n"
-                f"   • <b>BUY Trigger:</b> <code>{p['entry']:.2f}</code>  (Limit: <code>{p['limit_px']:.2f}</code>)\n"
-                f"   • <b>Stop-Loss:</b> <code>{p['sl']:.2f}</code>  (-{p['sl_pct']:.2f}%)\n"
-                f"   • <b>Qty:</b> <b>{p['qty']}</b> | Req Margin: <b>₹{p['req_margin']:,}</b> | Risk: ₹{p['max_risk']}"
-            )
-        lines.extend([
-            "━━━━━━━━━━━━━━━━━━━━",
-            "⏰ <b>Cutoff:</b> Cancel untriggered at <b>11:00 AM</b>",
-            "🏁 <b>Exit:</b> No target/trail — square-off at <b>03:14 PM</b>",
-            "⚠️ <i>Overlap day: ensure remaining margin covers Qty if ORB5_PRO is open.</i>",
-        ])
-        msg = "\n".join(lines)
-        print(msg)
-        send_telegram(msg)
-
-    except Exception as e:
-        err_txt = html.escape(str(e)[:300])
-        send_telegram(f"❌ <b>HB_15M LONG Scanner Error</b>\n<code>{err_txt}</code>")
-        raise
-
-
-if __name__ == "__main__":
-    main()
+            if not has_target_15m_bars(df, target_date):
+                missing_b
