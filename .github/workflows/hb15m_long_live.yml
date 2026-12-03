@@ -37,4 +37,6 @@ jobs:
           CAPITAL: "27000"
           RISK_RS: "250"
           NF_MIN: "0.10"
+          REQUEST_DELAY: "1.25"
+
         run: python hb15m_long_live.py
