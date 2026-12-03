@@ -548,4 +548,105 @@ def main():
                 api_fail += 1
                 continue
             if not has_target_15m_bars(df, target_date):
-                missing_b
+                missing_bar_syms.append(sym)
+                continue
+            scanned += 1
+            res = evaluate_stock(sym, df, target_date)
+            if res is not None:
+                cands.append(res)
+
+        still_missing = 0
+        if missing_bar_syms and is_live_today and not rate_aborted:
+            print(f"{len(missing_bar_syms)} stocks missing 09:15-09:25 bars on pass 1; waiting 5s before batch retry...")
+            time.sleep(5)
+            for sym in missing_bar_syms:
+                raw, status = fetch_5m(fyers, f"NSE:{sym}-EQ", datetime.now(IST), lookback_days=LOOKBACK_DAYS)
+                if status == "rate_limit":
+                    rate_aborted = True
+                    api_fail += 1
+                    break
+                df = prepare_bars(raw)
+                if df is None:
+                    api_fail += 1
+                    continue
+                if not has_target_15m_bars(df, target_date):
+                    still_missing += 1
+                    continue
+                scanned += 1
+                res = evaluate_stock(sym, df, target_date)
+                if res is not None:
+                    cands.append(res)
+        else:
+            still_missing = len(missing_bar_syms)
+
+        scan_note = f"{scanned}/{total_universe}"
+        if still_missing or api_fail:
+            scan_note += f" (missing_bar={still_missing}, api_err={api_fail})"
+        if rate_aborted:
+            scan_note += " [429-STOP]"
+
+        print(f"Scanned {scan_note} | Qualified: {len(cands)}")
+        picks, skipped = size_candidates(cands, avail_margin)
+        header_warn = "⚠️ <b>PARTIAL SCAN (429 Rate Limit Hit)</b>\n" if rate_aborted else ""
+
+        if not picks:
+            extra = f"\n⚠️ Skipped (risk/margin): {html.escape(', '.join(skipped))}" if skipped else ""
+            msg = (
+                f"{header_warn}"
+                f"🟢 <b>HB_15M LONG — {html.escape(mode_tag)}</b>\n"
+                f"📅 Date: <code>{target_date}</code>\n"
+                f"📊 Nifty 50 (09:30): <b>{n_0930:,.2f} ({n_chg:+.2f}%)</b> ✅\n"
+                f"🔎 Scanned: {html.escape(scan_note)}\n"
+                f"⚪ <b>NO TRADE</b> — 0 High-Beta stocks passed (ATR% &gt;= {MIN_ATR_PCT}%, RVOL &gt;= {MIN_RVOL15}x, Body &gt;= {int(MIN_BODY*100)}%).{extra}"
+            )
+            send_telegram(msg)
+            return
+
+        ltp_map = fetch_ltps(fyers, [p["sym"] for p in picks]) if mode_tag.startswith("LIVE") else {}
+
+        lines = []
+        if header_warn:
+            lines.append(header_warn.strip())
+        lines.extend([
+            f"🚀 <b>HB_15M LONG (V10) — {html.escape(mode_tag)}</b>",
+            f"📅 Date: <code>{target_date}</code> | Nifty: <b>{n_chg:+.2f}%</b> ✅",
+            f"🔎 Scanned: {html.escape(scan_note)}",
+            f"💰 Sizing: Risk <b>₹{int(RISK_RS)}</b> | {html.escape(bal_label)} (5x est.)",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ])
+        for idx, p in enumerate(picks, 1):
+            safe_sym = html.escape(p["sym"])
+            ltp = ltp_map.get(p["sym"])
+            ltp_line = ""
+            if ltp is not None:
+                if ltp >= p["entry"]:
+                    ltp_line = f"\n   • ⚡ <b>LTP {ltp:.2f} &gt;= Trigger</b> (Already crossed — use Limit/Market, not SL-Trigger)"
+                else:
+                    ltp_line = f"\n   • ⏳ LTP: <code>{ltp:.2f}</code> (Pending BUY SL-Trigger)"
+            lines.append(
+                f"<b>{idx}. {safe_sym}</b> (RVOL <b>{p['rvol15']}x</b> | ATR {p['atr_pct']}% | Body {p['body_pct']}%)\n"
+                f"   • <b>BUY Trigger:</b> <code>{p['entry']:.2f}</code>  (Limit: <code>{p['limit_px']:.2f}</code>)\n"
+                f"   • <b>Stop-Loss:</b> <code>{p['sl']:.2f}</code>  (-{p['sl_pct']:.2f}%)\n"
+                f"   • <b>Qty:</b> <b>{p['qty']}</b> | Est. Margin: <b>₹{p['req_margin']:,}</b> | Risk: ₹{p['max_risk']}"
+                f"{ltp_line}"
+            )
+        if skipped:
+            lines.append(f"⚠️ <i>Skipped: {html.escape(', '.join(skipped))}</i>")
+        lines.extend([
+            "━━━━━━━━━━━━━━━━━━━━",
+            "⏰ <b>Cutoff:</b> Cancel untriggered at <b>11:00 AM</b>",
+            "🏁 <b>Exit:</b> No target/trail — square-off at <b>03:14 PM</b>",
+            "ℹ️ <i>Verify exact Req Margin on Fyers order screen (some high-beta stocks get &lt;5x).</i>",
+        ])
+        msg = "\n".join(lines)
+        print(msg)
+        send_telegram(msg)
+
+    except Exception as e:
+        err_txt = html.escape(str(e)[:300])
+        send_telegram(f"❌ <b>HB_15M LONG Scanner Error</b>\n<code>{err_txt}</code>")
+        raise
+
+
+if __name__ == "__main__":
+    main()
