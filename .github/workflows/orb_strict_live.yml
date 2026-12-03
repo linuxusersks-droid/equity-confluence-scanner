@@ -33,4 +33,6 @@ jobs:
           CAPITAL: '25000'
           RISK_RS: '500'
           SEND_EMPTY: '1'
+          REQUEST_DELAY: "1.25"
+
         run: python orb_strict_live.py
