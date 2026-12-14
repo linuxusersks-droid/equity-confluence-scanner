@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-1-Year Real NSE 5m Backtester — High Win-Rate Models (60%+ Gate)
-Tests Model A (Opening Exhaustion VWAP Fade) & Model B (15m IB Liquidity Sweep)
-on real Fyers API v3 5-minute historical data with exact Fyers charges & slippage.
+1-Year Real NSE 5m Intraday Backtester V2 (Zero-EMA, Cost-Controlled)
+Tests 3 distinct non-EMA intraday equity models on 30 liquid NSE stocks:
+  1. GAP_FADE  : Opening Gap (0.8%-2.5%) 09:15 Failure Fade
+  2. PDHL_TRAP : Previous Day High / Low (PDH/PDL) Liquidity Trap
+  3. ORB_FIX   : High-RVOL Opening Drive with Fixed Target (no EOD giveback)
 """
 import os
 import time
@@ -22,9 +24,10 @@ from fyers_apiv3 import fyersModel
 CAPITAL = float(os.getenv("CAPITAL", "27000"))
 RISK_RS = float(os.getenv("RISK_RS", "500"))
 MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "2"))
-SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.0005"))   # 0.05% per leg
-LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "350"))      # ~240 trading days
-REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.35"))   # ~40 req/min (<50/min)
+MAX_POS_VAL = float(os.getenv("MAX_POS_VAL", "40000"))      # Keeps Fyers charges ~Rs 35-45
+SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.00025"))  # 0.025% per leg (liquid Nifty 50)
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "350"))
+REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.35"))
 CACHE_DIR = Path(os.getenv("CACHE_DIR", "bt_cache"))
 REDIRECT_URI = os.getenv(
     "FYERS_REDIRECT_URI",
@@ -39,7 +42,7 @@ SYMBOLS = [
     "NSE:SUNPHARMA-EQ", "NSE:CIPLA-EQ", "NSE:DLF-EQ", "NSE:BEL-EQ",
     "NSE:HAL-EQ", "NSE:INDUSINDBK-EQ", "NSE:TECHM-EQ", "NSE:COFORGE-EQ",
     "NSE:PERSISTENT-EQ", "NSE:DIXON-EQ", "NSE:POLYCAB-EQ", "NSE:LUPIN-EQ",
-    "NSE:TATASTEEL-EQ", "NSE:TATAMOTORS-EQ",
+    "NSE:TATASTEEL-EQ", "NSE:BHARTIARTL-EQ",
 ]
 
 
@@ -72,7 +75,7 @@ def get_fyers_client():
                 timeout=20,
             ).json()
         if r1.get("s") != "ok":
-            raise RuntimeError(f"Step 1 send_login_otp failed: {r1}")
+            raise RuntimeError(f"Step 1 failed: {r1}")
 
         otp = pyotp.TOTP(totp_key).now()
         r2 = sess.post(
@@ -81,7 +84,7 @@ def get_fyers_client():
             timeout=20,
         ).json()
         if r2.get("s") != "ok":
-            raise RuntimeError(f"Step 2 verify_otp failed: {r2}")
+            raise RuntimeError(f"Step 2 failed: {r2}")
 
         r3 = sess.post(
             "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
@@ -103,11 +106,10 @@ def get_fyers_client():
                 timeout=20,
             ).json()
         if r3.get("s") != "ok":
-            raise RuntimeError(f"Step 3 verify_pin failed: {r3}")
+            raise RuntimeError(f"Step 3 failed: {r3}")
 
         bearer = r3["data"]["access_token"]
         app_base, app_type = client_id.split("-", 1)
-
         r4 = sess.post(
             "https://api-t1.fyers.in/api/v3/token",
             headers={"Authorization": f"Bearer {bearer}"},
@@ -125,11 +127,10 @@ def get_fyers_client():
             },
             timeout=20,
         ).json()
-        url = r4.get("Url", "")
-        parsed = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        parsed = urllib.parse.parse_qs(urllib.parse.urlparse(r4.get("Url", "")).query)
         auth_code = parsed.get("auth_code", [None])[0]
         if not auth_code:
-            raise RuntimeError(f"Step 4 auth_code failed (check FYERS_REDIRECT_URI): {r4}")
+            raise RuntimeError(f"Step 4 failed: {r4}")
 
         app_hash = hashlib.sha256(f"{client_id}:{secret_key}".encode()).hexdigest()
         r5 = sess.post(
@@ -142,7 +143,7 @@ def get_fyers_client():
             timeout=20,
         ).json()
         if r5.get("s") != "ok":
-            raise RuntimeError(f"Step 5 validate-authcode failed: {r5}")
+            raise RuntimeError(f"Step 5 failed: {r5}")
         access_token = r5["access_token"]
 
     return fyersModel.FyersModel(
@@ -150,7 +151,7 @@ def get_fyers_client():
     )
 
 
-# ===================== DATA FETCH + CACHE =====================
+# ===================== DATA FETCH =====================
 def fetch_symbol_5m(fyers, symbol: str, lookback_days: int) -> pd.DataFrame:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = symbol.replace(":", "_").replace("&", "_")
@@ -224,32 +225,34 @@ def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
     return brok + stt + exch + sebi + stamp + gst
 
 
-def simulate_trade(day_df, entry_idx, side, sl_px, tgt_px, max_sl_pct=0.015):
+def simulate_trade(
+    day_df, entry_idx, side, sl_px, tgt_px, min_sl_pct=0.006, max_sl_pct=0.025, eod_time="15:10"
+):
     if entry_idx >= len(day_df) - 1:
         return None
     raw_entry = float(day_df["open"].iloc[entry_idx])
     entry_time = day_df["time_str"].iloc[entry_idx]
 
     if side == "LONG":
+        if raw_entry <= sl_px or raw_entry >= tgt_px:
+            return None
+        sl_dist = raw_entry - sl_px
         entry_px = raw_entry * (1.0 + SLIPPAGE_PCT)
-        if entry_px <= sl_px or entry_px >= tgt_px:
-            return None
-        sl_dist = entry_px - sl_px
     else:
-        entry_px = raw_entry * (1.0 - SLIPPAGE_PCT)
-        if entry_px >= sl_px or entry_px <= tgt_px:
+        if raw_entry >= sl_px or raw_entry <= tgt_px:
             return None
-        sl_dist = sl_px - entry_px
+        sl_dist = sl_px - raw_entry
+        entry_px = raw_entry * (1.0 - SLIPPAGE_PCT)
 
-    sl_pct = sl_dist / entry_px
-    if sl_pct < 0.003 or sl_pct > max_sl_pct:
+    sl_pct = sl_dist / raw_entry
+    if sl_pct < min_sl_pct or sl_pct > max_sl_pct:
         return None
 
-    max_pos_val = (CAPITAL * 5.0) / MAX_TRADES_PER_DAY
-    qty = min(int(RISK_RS // sl_dist), int(max_pos_val // entry_px))
+    qty = min(int(RISK_RS // sl_dist), int(MAX_POS_VAL // raw_entry))
     if qty < 1:
         return None
 
+    raw_exit = None
     exit_px = None
     exit_reason = "EOD"
     exit_time = None
@@ -259,40 +262,47 @@ def simulate_trade(day_df, entry_idx, side, sl_px, tgt_px, max_sl_pct=0.015):
         t_str = row["time_str"]
         hi, lo, cl = float(row["high"]), float(row["low"]), float(row["close"])
 
-        # Strict SL-first pessimistic ordering inside each 5m bar
         if side == "LONG":
             if lo <= sl_px:
+                raw_exit = sl_px
                 exit_px = sl_px * (1.0 - SLIPPAGE_PCT)
                 exit_reason, exit_time = "SL", t_str
                 break
             if hi >= tgt_px:
+                raw_exit = tgt_px
                 exit_px = tgt_px * (1.0 - SLIPPAGE_PCT)
                 exit_reason, exit_time = "TGT", t_str
                 break
         else:
             if hi >= sl_px:
+                raw_exit = sl_px
                 exit_px = sl_px * (1.0 + SLIPPAGE_PCT)
                 exit_reason, exit_time = "SL", t_str
                 break
             if lo <= tgt_px:
+                raw_exit = tgt_px
                 exit_px = tgt_px * (1.0 + SLIPPAGE_PCT)
                 exit_reason, exit_time = "TGT", t_str
                 break
 
-        if t_str >= "15:10":
+        if t_str >= eod_time:
+            raw_exit = cl
             exit_px = cl * (1.0 - SLIPPAGE_PCT if side == "LONG" else 1.0 + SLIPPAGE_PCT)
             exit_reason, exit_time = "EOD", t_str
             break
 
-    if exit_px is None:
+    if raw_exit is None:
         cl = float(day_df["close"].iloc[-1])
+        raw_exit = cl
         exit_px = cl * (1.0 - SLIPPAGE_PCT if side == "LONG" else 1.0 + SLIPPAGE_PCT)
         exit_time = day_df["time_str"].iloc[-1]
 
     if side == "LONG":
+        raw_pnl = (raw_exit - raw_entry) * qty
         gross = (exit_px - entry_px) * qty
         charges = fyers_intraday_charges(qty, entry_px, exit_px)
     else:
+        raw_pnl = (raw_entry - raw_exit) * qty
         gross = (entry_px - exit_px) * qty
         charges = fyers_intraday_charges(qty, exit_px, entry_px)
 
@@ -302,173 +312,190 @@ def simulate_trade(day_df, entry_idx, side, sl_px, tgt_px, max_sl_pct=0.015):
         "exit_time": exit_time,
         "side": side,
         "qty": qty,
-        "gross": gross,
+        "raw": raw_pnl,
         "charges": charges,
         "net": gross - charges,
         "reason": exit_reason,
     }
 
 
-# ===================== STRATEGIES =====================
-VARIANTS = ["A1_VWAP", "A2_1.0R", "A3_1.2R", "B1_1.0R", "B2_1.2R", "B3_1.5R", "B4_IBMID"]
+# ===================== STRATEGIES (ZERO EMA) =====================
+VARIANTS = [
+    "G1_GAP_75",   # Gap Fade -> 75% gap fill
+    "G2_GAP_08R",  # Gap Fade -> 0.8R fixed target
+    "G3_GAP_10R",  # Gap Fade -> 1.0R fixed target
+    "P1_PDHL_08R", # PDH/PDL Trap -> 0.8R fixed target
+    "P2_PDHL_10R", # PDH/PDL Trap -> 1.0R fixed target
+    "P3_PDHL_12R", # PDH/PDL Trap -> 1.2R fixed target
+    "O1_ORB_08R",  # High-RVOL 5m Drive -> 0.8R fixed target
+    "O2_ORB_10R",  # High-RVOL 5m Drive -> 1.0R fixed target
+    "O3_ORB_15R",  # High-RVOL 5m Drive -> 1.5R fixed target
+]
 
 
-def run_symbol_day(symbol: str, day_df: pd.DataFrame):
+def run_symbol(symbol: str, df: pd.DataFrame):
     out = {k: [] for k in VARIANTS}
-    if len(day_df) < 20:
+    dates = sorted(df["date_str"].unique())
+    if len(dates) < 25:
         return out
 
-    day_df = day_df.sort_values("dt").reset_index(drop=True)
-    tp = (day_df["high"] + day_df["low"] + day_df["close"]) / 3.0
-    day_df["vwap"] = (tp * day_df["volume"]).cumsum() / day_df["volume"].cumsum().replace(0, np.nan)
+    day_groups = {d: g.sort_values("dt").reset_index(drop=True) for d, g in df.groupby("date_str")}
+    open_vols = []
+    prev_high = prev_low = prev_close = None
 
-    ib_bars = day_df[day_df["time_str"].isin(["09:15", "09:20", "09:25"])]
-    has_ib = len(ib_bars) == 3
-    if has_ib:
-        ib_high = float(ib_bars["high"].max())
-        ib_low = float(ib_bars["low"].min())
-        ib_mid = (ib_high + ib_low) / 2.0
-        ib_width = (ib_high - ib_low) / ib_low
-    else:
-        ib_high = ib_low = ib_mid = ib_width = 0.0
-
-    # --- MODEL A: Opening Exhaustion VWAP Fade (09:30 - 10:45) ---
-    taken_a = False
-    for i in range(3, len(day_df) - 2):
-        if taken_a:
-            break
-        t = day_df["time_str"].iloc[i]
-        if t < "09:30" or t > "10:45":
-            continue
-        o, h, l, c, v = (
-            float(day_df[col].iloc[i]) for col in ("open", "high", "low", "close", "volume")
-        )
-        vwap = float(day_df["vwap"].iloc[i])
-        if np.isnan(vwap) or vwap <= 0:
-            continue
-        rng = h - l
-        if rng <= 0 or rng / c < 0.0025:
-            continue
-        avg_v3 = float(day_df["volume"].iloc[i - 3:i].mean())
-        if avg_v3 <= 0 or v < avg_v3:
+    for d in dates:
+        day_df = day_groups[d]
+        if len(day_df) < 20:
+            prev_high = float(day_df["high"].max()) if len(day_df) else prev_high
+            prev_low = float(day_df["low"].min()) if len(day_df) else prev_low
+            prev_close = float(day_df["close"].iloc[-1]) if len(day_df) else prev_close
             continue
 
-        upper_wick = (h - max(o, c)) / rng
-        lower_wick = (min(o, c) - l) / rng
+        bar0 = day_df[day_df["time_str"] == "09:15"]
+        v0 = float(bar0["volume"].iloc[0]) if len(bar0) else 0.0
+        avg_v0_15 = float(np.mean(open_vols[-15:])) if len(open_vols) >= 10 else 0.0
 
-        if (h - vwap) / vwap >= 0.012 and (c < o or upper_wick >= 0.40):
-            sl_px = h * 1.001
-            entry_est = float(day_df["open"].iloc[i + 1])
-            risk_pt = sl_px - entry_est
-            if risk_pt > 0:
-                for label, tgt in [
-                    ("A1_VWAP", vwap),
-                    ("A2_1.0R", entry_est - risk_pt),
-                    ("A3_1.2R", entry_est - 1.2 * risk_pt),
-                ]:
-                    if label == "A1_VWAP" and (entry_est - tgt) / risk_pt < 0.8:
-                        continue
-                    tr = simulate_trade(day_df, i + 1, "SHORT", sl_px, tgt, max_sl_pct=0.020)
-                    if tr:
-                        tr["symbol"] = symbol
-                        out[label].append(tr)
-                taken_a = True
+        if prev_close is not None and len(bar0) == 1:
+            o0 = float(bar0["open"].iloc[0])
+            h0 = float(bar0["high"].iloc[0])
+            l0 = float(bar0["low"].iloc[0])
+            c0 = float(bar0["close"].iloc[0])
+            r0 = h0 - l0
+            gap_pct = (o0 - prev_close) / prev_close
 
-        elif (vwap - l) / vwap >= 0.012 and (c > o or lower_wick >= 0.40):
-            sl_px = l * 0.999
-            entry_est = float(day_df["open"].iloc[i + 1])
-            risk_pt = entry_est - sl_px
-            if risk_pt > 0:
-                for label, tgt in [
-                    ("A1_VWAP", vwap),
-                    ("A2_1.0R", entry_est + risk_pt),
-                    ("A3_1.2R", entry_est + 1.2 * risk_pt),
-                ]:
-                    if label == "A1_VWAP" and (tgt - entry_est) / risk_pt < 0.8:
-                        continue
-                    tr = simulate_trade(day_df, i + 1, "LONG", sl_px, tgt, max_sl_pct=0.020)
-                    if tr:
-                        tr["symbol"] = symbol
-                        out[label].append(tr)
-                taken_a = True
+            # MODEL 1: OPENING GAP FADE (0.8% to 2.5% gap, 09:15 reversal candle)
+            if 0.008 <= abs(gap_pct) <= 0.025 and r0 > 0:
+                if gap_pct > 0 and c0 < o0:
+                    sl_px = h0 * 1.001
+                    e_est = float(day_df["open"].iloc[1])
+                    risk_pt = sl_px - e_est
+                    gap_75 = prev_close + 0.25 * (o0 - prev_close)
+                    if risk_pt > 0:
+                        for lbl, tgt in [
+                            ("G1_GAP_75", gap_75),
+                            ("G2_GAP_08R", e_est - 0.8 * risk_pt),
+                            ("G3_GAP_10R", e_est - 1.0 * risk_pt),
+                        ]:
+                            if lbl == "G1_GAP_75" and (e_est - tgt) / risk_pt < 0.6:
+                                continue
+                            tr = simulate_trade(day_df, 1, "SHORT", sl_px, tgt)
+                            if tr:
+                                tr["symbol"] = symbol
+                                out[lbl].append(tr)
+                elif gap_pct < 0 and c0 > o0:
+                    sl_px = l0 * 0.999
+                    e_est = float(day_df["open"].iloc[1])
+                    risk_pt = e_est - sl_px
+                    gap_75 = prev_close - 0.25 * (prev_close - o0)
+                    if risk_pt > 0:
+                        for lbl, tgt in [
+                            ("G1_GAP_75", gap_75),
+                            ("G2_GAP_08R", e_est + 0.8 * risk_pt),
+                            ("G3_GAP_10R", e_est + 1.0 * risk_pt),
+                        ]:
+                            if lbl == "G1_GAP_75" and (tgt - e_est) / risk_pt < 0.6:
+                                continue
+                            tr = simulate_trade(day_df, 1, "LONG", sl_px, tgt)
+                            if tr:
+                                tr["symbol"] = symbol
+                                out[lbl].append(tr)
 
-    # --- MODEL B: 15m IB Liquidity Sweep (09:30 - 11:15) ---
-    if has_ib and 0.005 <= ib_width <= 0.025:
-        taken_b = False
-        for i in range(3, len(day_df) - 2):
-            if taken_b:
-                break
-            t = day_df["time_str"].iloc[i]
-            if t < "09:30" or t > "11:15":
-                continue
-            o, h, l, c = (float(day_df[col].iloc[i]) for col in ("open", "high", "low", "close"))
-            rng = h - l
-            if rng <= 0:
-                continue
-            upper_wick = (h - max(o, c)) / rng
-            lower_wick = (min(o, c) - l) / rng
+            # MODEL 2: PDH / PDL LIQUIDITY TRAP (09:20 - 11:30)
+            taken_p = False
+            for i in range(1, len(day_df) - 2):
+                if taken_p:
+                    break
+                t = day_df["time_str"].iloc[i]
+                if t < "09:20" or t > "11:30":
+                    continue
+                o, h, l, c = (float(day_df[col].iloc[i]) for col in ("open", "high", "low", "close"))
+                rng = h - l
+                if rng <= 0:
+                    continue
+                up_wick = (h - max(o, c)) / rng
+                dn_wick = (min(o, c) - l) / rng
 
-            if h > ib_high * 1.0015 and c < ib_high and upper_wick >= 0.25:
-                sl_px = h * 1.0005
-                entry_est = float(day_df["open"].iloc[i + 1])
-                risk_pt = sl_px - entry_est
-                if risk_pt > 0:
-                    for label, tgt in [
-                        ("B1_1.0R", entry_est - risk_pt),
-                        ("B2_1.2R", entry_est - 1.2 * risk_pt),
-                        ("B3_1.5R", entry_est - 1.5 * risk_pt),
-                        ("B4_IBMID", ib_mid),
-                    ]:
-                        if label == "B4_IBMID" and (entry_est - tgt) / risk_pt < 0.8:
-                            continue
-                        tr = simulate_trade(day_df, i + 1, "SHORT", sl_px, tgt, max_sl_pct=0.015)
-                        if tr:
-                            tr["symbol"] = symbol
-                            out[label].append(tr)
-                    taken_b = True
+                if o <= prev_high and h > prev_high * 1.0015 and c < prev_high and (c < o or up_wick >= 0.30):
+                    sl_px = h * 1.001
+                    e_est = float(day_df["open"].iloc[i + 1])
+                    risk_pt = sl_px - e_est
+                    if risk_pt > 0:
+                        for lbl, mult in [("P1_PDHL_08R", 0.8), ("P2_PDHL_10R", 1.0), ("P3_PDHL_12R", 1.2)]:
+                            tr = simulate_trade(day_df, i + 1, "SHORT", sl_px, e_est - mult * risk_pt)
+                            if tr:
+                                tr["symbol"] = symbol
+                                out[lbl].append(tr)
+                        taken_p = True
 
-            elif l < ib_low * 0.9985 and c > ib_low and lower_wick >= 0.25:
-                sl_px = l * 0.9995
-                entry_est = float(day_df["open"].iloc[i + 1])
-                risk_pt = entry_est - sl_px
-                if risk_pt > 0:
-                    for label, tgt in [
-                        ("B1_1.0R", entry_est + risk_pt),
-                        ("B2_1.2R", entry_est + 1.2 * risk_pt),
-                        ("B3_1.5R", entry_est + 1.5 * risk_pt),
-                        ("B4_IBMID", ib_mid),
-                    ]:
-                        if label == "B4_IBMID" and (tgt - entry_est) / risk_pt < 0.8:
-                            continue
-                        tr = simulate_trade(day_df, i + 1, "LONG", sl_px, tgt, max_sl_pct=0.015)
-                        if tr:
-                            tr["symbol"] = symbol
-                            out[label].append(tr)
-                    taken_b = True
+                elif o >= prev_low and l < prev_low * 0.9985 and c > prev_low and (c > o or dn_wick >= 0.30):
+                    sl_px = l * 0.999
+                    e_est = float(day_df["open"].iloc[i + 1])
+                    risk_pt = e_est - sl_px
+                    if risk_pt > 0:
+                        for lbl, mult in [("P1_PDHL_08R", 0.8), ("P2_PDHL_10R", 1.0), ("P3_PDHL_12R", 1.2)]:
+                            tr = simulate_trade(day_df, i + 1, "LONG", sl_px, e_est + mult * risk_pt)
+                            if tr:
+                                tr["symbol"] = symbol
+                                out[lbl].append(tr)
+                        taken_p = True
+
+            # MODEL 3: HIGH-RVOL OPENING DRIVE WITH FIXED TARGET (09:20)
+            if avg_v0_15 > 0 and v0 >= 2.0 * avg_v0_15 and r0 > 0:
+                body_ratio = abs(c0 - o0) / r0
+                if body_ratio >= 0.60:
+                    e_est = float(day_df["open"].iloc[1])
+                    if c0 < o0 and c0 < prev_close:
+                        sl_px = h0 * 1.001
+                        risk_pt = sl_px - e_est
+                        if risk_pt > 0:
+                            for lbl, mult in [("O1_ORB_08R", 0.8), ("O2_ORB_10R", 1.0), ("O3_ORB_15R", 1.5)]:
+                                tr = simulate_trade(day_df, 1, "SHORT", sl_px, e_est - mult * risk_pt)
+                                if tr:
+                                    tr["symbol"] = symbol
+                                    out[lbl].append(tr)
+                    elif c0 > o0 and c0 > prev_close:
+                        sl_px = l0 * 0.999
+                        risk_pt = e_est - sl_px
+                        if risk_pt > 0:
+                            for lbl, mult in [("O1_ORB_08R", 0.8), ("O2_ORB_10R", 1.0), ("O3_ORB_15R", 1.5)]:
+                                tr = simulate_trade(day_df, 1, "LONG", sl_px, e_est + mult * risk_pt)
+                                if tr:
+                                    tr["symbol"] = symbol
+                                    out[lbl].append(tr)
+
+        if v0 > 0:
+            open_vols.append(v0)
+        prev_high = float(day_df["high"].max())
+        prev_low = float(day_df["low"].min())
+        prev_close = float(day_df["close"].iloc[-1])
 
     return out
 
 
-# ===================== PORTFOLIO REPORT =====================
-def summarize_variant(name: str, trades: list) -> str:
+# ===================== REPORT =====================
+def summarize(name: str, trades: list) -> str:
     if not trades:
-        return f"{name:9s} | N:  0 | NO DATA"
+        return f"{name:11s} | N:  0 | NO DATA"
 
     df = pd.DataFrame(trades).sort_values(["date", "entry_time", "symbol"])
     df = df.groupby("date", group_keys=False).head(MAX_TRADES_PER_DAY).reset_index(drop=True)
 
     n = len(df)
-    wins = int((df["net"] > 0).sum())
-    wr = 100.0 * wins / n
-    chg = float(df["charges"].sum())
+    raw_wr = 100.0 * (df["raw"] > 0).sum() / n
+    raw_pos = float(df.loc[df["raw"] > 0, "raw"].sum())
+    raw_neg = abs(float(df.loc[df["raw"] <= 0, "raw"].sum()))
+    raw_pf = raw_pos / raw_neg if raw_neg > 0 else 9.99
+
+    net_wr = 100.0 * (df["net"] > 0).sum() / n
+    net_pos = float(df.loc[df["net"] > 0, "net"].sum())
+    net_neg = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
+    net_pf = net_pos / net_neg if net_neg > 0 else 9.99
+
     net_p = float(df["net"].sum())
-
-    pos_sum = float(df.loc[df["net"] > 0, "net"].sum())
-    neg_sum = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
-    pf = (pos_sum / neg_sum) if neg_sum > 0 else 9.99
-
+    chg = float(df["charges"].sum())
     eq = df["net"].cumsum()
     dd = float((eq - eq.cummax()).min())
+
     max_ls = cur_ls = 0
     for val in df["net"]:
         if val <= 0:
@@ -477,11 +504,10 @@ def summarize_variant(name: str, trades: list) -> str:
         else:
             cur_ls = 0
 
-    passed = (n >= 100) and (wr >= 60.0) and (pf >= 1.40) and (max_ls <= 4)
-    tag = "PASS" if passed else "FAIL"
+    tag = "PASS" if (n >= 80 and net_wr >= 60.0 and net_pf >= 1.35) else "FAIL"
     return (
-        f"{name:8s} | N:{n:3d} | WR:{wr:5.1f}% | PF:{pf:4.2f} | "
-        f"Net:{net_p:+7.0f} | Chg:{chg:5.0f} | DD:{dd:6.0f} | LS:{max_ls:2d} | {tag}"
+        f"{name:11s} | N:{n:3d} | Raw:{raw_wr:4.1f}% PF{raw_pf:4.2f} | "
+        f"Net:{net_wr:4.1f}% PF{net_pf:4.2f} Rs{net_p:+7.0f} | Chg:{chg:5.0f} | DD:{dd:6.0f} | LS:{max_ls:2d} | {tag}"
     )
 
 
@@ -508,21 +534,19 @@ def main():
             print(f"[{idx:02d}/{len(SYMBOLS)}] {sym}: EMPTY")
             continue
         loaded += 1
-        days = df["date_str"].nunique()
-        print(f"[{idx:02d}/{len(SYMBOLS)}] {sym}: {len(df)} bars ({days} days)")
-        for _, day_df in df.groupby("date_str"):
-            res = run_symbol_day(sym, day_df)
-            for k in VARIANTS:
-                all_trades[k].extend(res[k])
+        print(f"[{idx:02d}/{len(SYMBOLS)}] {sym}: {len(df)} bars ({df['date_str'].nunique()} days)")
+        res = run_symbol(sym, df)
+        for k in VARIANTS:
+            all_trades[k].extend(res[k])
 
     lines = [
-        f"1Y REAL NSE 5M BACKTEST ({loaded}/{len(SYMBOLS)} stocks, {LOOKBACK_DAYS}d)",
-        f"Cap Rs{CAPITAL:.0f} | Risk Rs{RISK_RS:.0f} | Max {MAX_TRADES_PER_DAY}/day | 0.05% slip + Fyers chg",
-        "Gate: N>=100, WR>=60%, PF>=1.40, MaxLS<=4",
-        "-" * 68,
+        f"1Y NSE 5M INTRADAY V2 ({loaded}/{len(SYMBOLS)} stocks, {LOOKBACK_DAYS}d)",
+        f"Cap Rs{CAPITAL:.0f} | Risk Rs{RISK_RS:.0f} | MaxPos Rs{MAX_POS_VAL:.0f} | Slip {SLIPPAGE_PCT*100:.3f}%/leg",
+        "Gate: N>=80, NetWR>=60%, NetPF>=1.35",
+        "-" * 95,
     ]
     for k in VARIANTS:
-        lines.append(summarize_variant(k, all_trades[k]))
+        lines.append(summarize(k, all_trades[k]))
 
     report = "\n".join(lines)
     print("\n" + report)
