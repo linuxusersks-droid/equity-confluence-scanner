@@ -1,0 +1,29 @@
+name: Backtest 60WR Models (Manual)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install fyers-apiv3 pandas numpy pyotp requests
+      - name: Run 1Y Real Fyers 5m Backtest
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FYERS_REDIRECT_URI: "https://trade.fyers.in/api-login/redirect-uri/index.html"
+          CAPITAL: "27000"
+          RISK_RS: "500"
+          LOOKBACK_DAYS: "350"
+          REQUEST_DELAY: "1.35"
+        run: python backtest_60wr.py
