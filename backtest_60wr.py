@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-V7 EXIT & REVERSAL PROTECTION TEST — ORB5_PRO SHORT (Exact 60 Stocks, 1-Year Fyers 5m)
-Tests whether Breakeven Trail, VWAP (hlc3) Exit, Fixed Target, or Early Time Exit
-fixes V-shaped intraday reversals (like LUPIN 17-Dec & Oct-Dec 2026 chop) WITHOUT
-destroying full-year profitability.
+V8 MORNING SCALP (09:20 -> 09:35) + HIGH QUANTITY STRESS TEST — ORB5_PRO (60 Stocks, 1Y Fyers 5m)
+Tests:
+  1) Immediate entry right after 09:20 alert vs +5m manual delay vs Pending Trigger
+  2) Quick morning close at 09:35 AM (plus 09:30 / 09:45 / 10:00 vs V7 VWAP_11A benchmark)
+  3) Increased Quantity / Sizing (Rs 500 -> Rs 1,000 -> Rs 1,500 -> Full 4x / 5x Margin on Top-1)
 
-Reports BOTH Full-Year (H1/H2, No3, DD, LS) AND Recent 3M (Oct-Dec) Net P&L
-at 0.05%/leg (Heavy) and 0.10%/leg (Brutal) slippage.
+Reports BOTH Raw (pre-cost) and Net (@ 0.05%/leg Realistic & 0.10%/leg Brutal),
+plus H1/H2, Oct-Dec, Avg Move %, Avg Charges, Max DD, and Worst Single Trade.
 """
 import os
 import math
@@ -25,7 +26,6 @@ from fyers_apiv3 import fyersModel
 
 # ===================== CONFIG =====================
 CAPITAL = float(os.getenv("CAPITAL", "27000"))
-RISK_RS = float(os.getenv("RISK_RS", "500"))
 MIS_LEV = 5.0
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "350"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.35"))
@@ -135,7 +135,7 @@ def get_fyers_client():
             headers={"Authorization": f"Bearer {bearer}"},
             json={
                 "fyers_id": fy_id, "app_id": app_base, "redirect_uri": REDIRECT_URI,
-                "appType": app_type, "code_challenge": "", "state": "bt7", "scope": "",
+                "appType": app_type, "code_challenge": "", "state": "bt8", "scope": "",
                 "nonce": "", "response_type": "code", "create_cookie": True,
             },
             timeout=20,
@@ -238,8 +238,8 @@ def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
     return brok + stt + exch + sebi + stamp + gst
 
 
-# ===================== EXACT ORB5_PRO CANDIDATES + SESSION VWAP =====================
-def precompute_orb5_entries(symbol_dfs: dict, nf_ctx: dict):
+# ===================== CANDIDATE PRECOMPUTATION =====================
+def precompute_orb5(symbol_dfs: dict, nf_ctx: dict):
     by_date = {}
     day_lookup = {}
 
@@ -273,13 +273,13 @@ def precompute_orb5_entries(symbol_dfs: dict, nf_ctx: dict):
                         body = (op - cl) / rng
                         rvol5 = v0 / v5_avg
                         if body >= 0.45 and rvol5 >= 2.0:
-                            entry = tick_round(lo, "down")
+                            entry_trig = tick_round(lo, "down")
                             sl = tick_round(hi, "up")
-                            if sl > entry:
-                                sl_pct = (sl - entry) / entry * 100.0
+                            if sl > entry_trig:
+                                sl_pct = (sl - entry_trig) / entry_trig * 100.0
                                 if 0.40 <= sl_pct <= 3.50:
                                     by_date.setdefault(d, []).append({
-                                        "sym": sym, "entry": entry, "sl": sl, "rvol5": rvol5,
+                                        "sym": sym, "trig": entry_trig, "sl": sl, "rvol5": rvol5,
                                     })
 
             if v0 > 0:
@@ -287,166 +287,166 @@ def precompute_orb5_entries(symbol_dfs: dict, nf_ctx: dict):
             if len(day_df):
                 prev_close = float(day_df["close"].iloc[-1])
 
-    sized_orders = []
-    for d in sorted(nf_ctx.keys()):
-        if nf_ctx[d] >= 0.20:
-            continue
-        cands = sorted(by_date.get(d, []), key=lambda x: -x["rvol5"])
+    valid_by_date = {
+        d: sorted(by_date.get(d, []), key=lambda x: -x["rvol5"])
+        for d in sorted(nf_ctx.keys())
+        if nf_ctx[d] < 0.20 and by_date.get(d)
+    }
+    return valid_by_date, day_lookup
+
+
+# ===================== SIZING & SIMULATION =====================
+def calc_qty(entry_px: float, sl_px: float, rem_margin: float, sizing_mode: str) -> int:
+    rps = sl_px - entry_px
+    if rps <= 0 or entry_px <= 0:
+        return 0
+    max_5x_qty = int((rem_margin * MIS_LEV) / entry_px)
+    if max_5x_qty < 1:
+        return 0
+
+    if sizing_mode == "R500":
+        raw = int(500.0 / rps)
+        ideal = 1 if (raw < 1 and rps <= 575.0) else raw
+        return min(max_5x_qty, ideal)
+    if sizing_mode == "R1000":
+        raw = int(1000.0 / rps)
+        ideal = 1 if (raw < 1 and rps <= 1150.0) else raw
+        return min(max_5x_qty, ideal)
+    if sizing_mode == "R1500":
+        raw = int(1500.0 / rps)
+        ideal = 1 if (raw < 1 and rps <= 1725.0) else raw
+        max_4x = int((rem_margin * 4.0) / entry_px)
+        return min(max_4x, ideal)
+    if sizing_mode == "FULL4X":
+        return int((rem_margin * 4.0) / entry_px)
+    if sizing_mode == "FULL5X":
+        return max_5x_qty
+    return 0
+
+
+def run_config(valid_by_date, day_lookup, slip_pct: float,
+               entry_mode: str, exit_bar_time: str, sizing_mode: str, max_trades: int,
+               vwap_11a: bool = False):
+    trades = []
+    for d, cands in valid_by_date.items():
         used_margin = 0.0
         taken = 0
         for item in cands:
-            if taken >= 3:
+            if taken >= max_trades:
                 break
-            rps = item["sl"] - item["entry"]
-            if rps <= 0:
+            day_df = day_lookup[(item["sym"], d)]
+            if len(day_df) < 6:
                 continue
-            raw_qty = int(RISK_RS / rps)
-            if raw_qty < 1:
-                if rps <= RISK_RS * 1.15:
-                    ideal_qty = 1
-                else:
+
+            sl_px = item["sl"]
+            trig_px = item["trig"]
+            fill_idx = raw_fill = None
+
+            if entry_mode == "IMMED_920":
+                row1 = day_df[day_df["time_str"] == "09:20"]
+                if row1.empty:
                     continue
-            else:
-                ideal_qty = raw_qty
+                fill_idx = int(row1.index[0])
+                raw_fill = float(row1["open"].iloc[0])
+            elif entry_mode == "DELAY_925":
+                row2 = day_df[day_df["time_str"] == "09:25"]
+                if row2.empty:
+                    continue
+                fill_idx = int(row2.index[0])
+                raw_fill = float(row2["open"].iloc[0])
+            elif entry_mode == "PEND_TRIG":
+                cutoff = min("10:30", exit_bar_time) if exit_bar_time < "10:30" else "10:30"
+                for j in range(1, len(day_df) - 1):
+                    row = day_df.iloc[j]
+                    if row["time_str"] > cutoff:
+                        break
+                    o, l = float(row["open"]), float(row["low"])
+                    if o <= trig_px:
+                        fill_idx, raw_fill = j, o
+                        break
+                    if l <= trig_px:
+                        fill_idx, raw_fill = j, trig_px
+                        break
+
+            if fill_idx is None or raw_fill is None or raw_fill >= sl_px:
+                continue
 
             rem_margin = max(0.0, CAPITAL - used_margin)
-            max_qty = int((rem_margin * MIS_LEV) / item["entry"])
-            if max_qty < 1:
+            qty = calc_qty(raw_fill, sl_px, rem_margin, sizing_mode)
+            if qty < 1:
                 continue
-            qty = min(max_qty, ideal_qty)
-            used_margin += (item["entry"] * qty) / MIS_LEV
+
+            used_margin += (raw_fill * qty) / MIS_LEV
             taken += 1
-            sized_orders.append({
-                "date": d, "sym": item["sym"], "trig": item["entry"],
-                "sl": item["sl"], "qty": qty,
+
+            entry_px = raw_fill * (1.0 - slip_pct)
+            raw_exit = exit_px = None
+            vwap_cnt = 0
+
+            for j in range(fill_idx, len(day_df)):
+                row = day_df.iloc[j]
+                t_str = row["time_str"]
+                hi = float(row["high"])
+                cl = float(row["close"])
+                vw = float(row["vwap"]) if not pd.isna(row["vwap"]) else cl
+
+                if hi >= sl_px:
+                    raw_exit = sl_px
+                    exit_px = sl_px * (1.0 + slip_pct)
+                    break
+
+                if t_str >= exit_bar_time:
+                    raw_exit = cl
+                    exit_px = cl * (1.0 + slip_pct)
+                    break
+
+                if vwap_11a and j > fill_idx and t_str >= "11:00":
+                    if cl > vw:
+                        vwap_cnt += 1
+                        if vwap_cnt >= 2:
+                            raw_exit = cl
+                            exit_px = cl * (1.0 + slip_pct)
+                            break
+                    else:
+                        vwap_cnt = 0
+
+            if raw_exit is None:
+                cl = float(day_df["close"].iloc[-1])
+                raw_exit = cl
+                exit_px = cl * (1.0 + slip_pct)
+
+            raw_pnl = (raw_fill - raw_exit) * qty
+            gross = (entry_px - exit_px) * qty
+            charges = fyers_intraday_charges(qty, exit_px, entry_px)
+            move_pct = (raw_fill - raw_exit) / raw_fill * 100.0
+
+            trades.append({
+                "date": d, "sym": item["sym"], "qty": qty,
+                "pos_val": raw_fill * qty, "move_pct": move_pct,
+                "raw": raw_pnl, "charges": charges, "net": gross - charges,
             })
 
-    return sized_orders, day_lookup
+    return pd.DataFrame(trades)
 
 
-# ===================== EXIT ENGINE =====================
-EXIT_MODES = [
-    # (label, be_trig_r, be_lock_r, trail_step_r, tgt_r, vwap_consec, vwap_after, eod_time)
-    ("01_BASE_EOD_1510", None, None, None, None, 0, None, "15:10"),
-    ("02_BE_at_0.7R",    0.70, 0.00, None, None, 0, None, "15:10"),
-    ("03_BE_at_1.0R",    1.00, 0.00, None, None, 0, None, "15:10"),
-    ("04_BE_1.0R+0.2L",  1.00, 0.20, None, None, 0, None, "15:10"),
-    ("05_TRAIL_1R_STEP", 1.00, 0.00, 0.50, None, 0, None, "15:10"),
-    ("06_VWAP_1BAR",     None, None, None, None, 1, "09:25", "15:10"),
-    ("07_VWAP_2BAR",     None, None, None, None, 2, "09:25", "15:10"),
-    ("08_VWAP_2BAR_11A", None, None, None, None, 2, "11:00", "15:10"),
-    ("09_TGT_1.5R",      None, None, None, 1.50, 0, None, "15:10"),
-    ("10_TGT_2.0R",      None, None, None, 2.00, 0, None, "15:10"),
-    ("11_TGT_2.5R",      None, None, None, 2.50, 0, None, "15:10"),
-    ("12_EARLY_1230",    None, None, None, None, 0, None, "12:30"),
-    ("13_EARLY_1400",    None, None, None, None, 0, None, "14:00"),
-    ("14_BE0.8+VWAP2",   0.80, 0.00, None, None, 2, "09:25", "15:10"),
-    ("15_BE1.0+TGT2.0",  1.00, 0.00, None, 2.00, 0, None, "15:10"),
-]
-
-
-def simulate_exit(day_df, trig_px, orig_sl, qty, slip_pct, cfg):
-    _, be_trig_r, be_lock_r, trail_step_r, tgt_r, vwap_consec, vwap_after, eod_time = cfg
-
-    fill_idx = raw_fill = None
-    for j in range(1, len(day_df) - 1):
-        row = day_df.iloc[j]
-        if row["time_str"] >= "10:30":
-            return None
-        o, l = float(row["open"]), float(row["low"])
-        if o <= trig_px:
-            fill_idx, raw_fill = j, o
-            break
-        if l <= trig_px:
-            fill_idx, raw_fill = j, trig_px
-            break
-    if fill_idx is None or raw_fill >= orig_sl:
-        return None
-
-    r_pt = orig_sl - raw_fill
-    if r_pt <= 0:
-        return None
-
-    entry_px = raw_fill * (1.0 - slip_pct)
-    cur_sl = orig_sl
-    tgt_px = (raw_fill - tgt_r * r_pt) if tgt_r else None
-
-    be_armed = False
-    max_fav_r = 0.0
-    vwap_cnt = 0
-    exit_px = None
-    reason = "EOD"
-
-    for j in range(fill_idx, len(day_df)):
-        row = day_df.iloc[j]
-        t_str = row["time_str"]
-        hi = float(row["high"])
-        lo = float(row["low"])
-        cl = float(row["close"])
-        vw = float(row["vwap"]) if not pd.isna(row["vwap"]) else cl
-
-        if hi >= cur_sl:
-            exit_px = cur_sl * (1.0 + slip_pct)
-            reason = "BE/TRL" if cur_sl < orig_sl else "SL"
-            break
-
-        if tgt_px is not None and lo <= tgt_px:
-            exit_px = tgt_px * (1.0 + slip_pct)
-            reason = "TGT"
-            break
-
-        if t_str >= eod_time:
-            exit_px = cl * (1.0 + slip_pct)
-            reason = "TIME"
-            break
-
-        if vwap_consec > 0 and j > fill_idx and t_str >= vwap_after:
-            if cl > vw:
-                vwap_cnt += 1
-                if vwap_cnt >= vwap_consec:
-                    exit_px = cl * (1.0 + slip_pct)
-                    reason = "VWAP"
-                    break
-            else:
-                vwap_cnt = 0
-
-        # Update Breakeven / Step Trail AFTER bar close (zero intrabar lookahead)
-        bar_fav_r = (raw_fill - lo) / r_pt
-        if bar_fav_r > max_fav_r:
-            max_fav_r = bar_fav_r
-
-        if be_trig_r is not None and not be_armed and max_fav_r >= be_trig_r:
-            new_sl = raw_fill - (be_lock_r or 0.0) * r_pt
-            if new_sl < cur_sl:
-                cur_sl = new_sl
-                be_armed = True
-
-        if trail_step_r is not None and be_armed:
-            steps = math.floor((max_fav_r - 1.0) / trail_step_r)
-            if steps >= 1:
-                lock_r = steps * trail_step_r
-                new_sl = raw_fill - lock_r * r_pt
-                if new_sl < cur_sl:
-                    cur_sl = new_sl
-
-    if exit_px is None:
-        exit_px = float(day_df["close"].iloc[-1]) * (1.0 + slip_pct)
-
-    gross = (entry_px - exit_px) * qty
-    charges = fyers_intraday_charges(qty, exit_px, entry_px)
-    return {"net": gross - charges, "charges": charges, "reason": reason}
-
-
-def summarize(label: str, trades: list, mid_date: str) -> str:
-    if not trades:
-        return f"{label:17s} | NO TRADES"
-    df = pd.DataFrame(trades)
+def fmt_row(label: str, df: pd.DataFrame, mid_date: str) -> str:
+    if df.empty:
+        return f"{label:24s} | NO TRADES"
     n = len(df)
-    wr = 100.0 * (df["net"] > 0).sum() / n
-    pos = float(df.loc[df["net"] > 0, "net"].sum())
-    neg = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
-    pf = pos / neg if neg > 0 else 9.99
+    raw_wr = 100.0 * (df["raw"] > 0).sum() / n
+    raw_pos = float(df.loc[df["raw"] > 0, "raw"].sum())
+    raw_neg = abs(float(df.loc[df["raw"] <= 0, "raw"].sum()))
+    raw_pf = raw_pos / raw_neg if raw_neg > 0 else 9.99
+
+    net_wr = 100.0 * (df["net"] > 0).sum() / n
+    net_pos = float(df.loc[df["net"] > 0, "net"].sum())
+    net_neg = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
+    net_pf = net_pos / net_neg if net_neg > 0 else 9.99
+
     net = float(df["net"].sum())
+    avg_chg = float(df["charges"].mean())
+    avg_mv = float(df["move_pct"].mean())
+    worst = float(df["net"].min())
 
     eq = df["net"].cumsum()
     dd = float((eq - eq.cummax()).min())
@@ -462,15 +462,11 @@ def summarize(label: str, trades: list, mid_date: str) -> str:
     h2 = float(df.loc[df["date"] >= mid_date, "net"].sum())
     q4 = float(df.loc[df["date"] >= "2026-10-01", "net"].sum())
 
-    df_no3 = df.sort_values("net", ascending=False).iloc[3:] if n > 10 else df
-    no3 = float(df_no3["net"].sum())
-
-    ym_pnl = df.groupby(df["date"].str.slice(0, 7))["net"].sum()
-    gm = f"{int((ym_pnl > 0).sum())}/{len(ym_pnl)}"
-
     return (
-        f"{label:17s} | N:{n:3d} | WR:{wr:4.1f}% | PF:{pf:4.2f} | Net:{net:+7.0f} | "
-        f"H1:{h1:+6.0f} H2:{h2:+6.0f} | Oct-Dec:{q4:+6.0f} | No3:{no3:+6.0f} | GM:{gm:5s} | DD:{dd:6.0f} | LS:{max_ls:2d}"
+        f"{label:24s} | N:{n:3d} | Raw:{raw_wr:4.1f}% PF{raw_pf:4.2f} | "
+        f"Net:{net_wr:4.1f}% PF{net_pf:4.2f} Rs{net:+7.0f} | "
+        f"H1:{h1:+6.0f} H2:{h2:+6.0f} Oct-D:{q4:+6.0f} | "
+        f"Mv:{avg_mv:+.2f}% Chg:{avg_chg:3.0f} | DD:{dd:6.0f} Wst:{worst:6.0f} LS:{max_ls:2d}"
     )
 
 
@@ -492,7 +488,7 @@ def main():
     nf_df = fetch_symbol_5m(fyers, NIFTY_SYMBOL, LOOKBACK_DAYS)
     nf_ctx = build_nifty_context(nf_df)
     all_dates = sorted(nf_ctx.keys())
-    mid_date = all_dates[len(all_dates) // 2] if all_dates else "2026-06-25"
+    mid_date = all_dates[len(all_dates) // 2] if all_dates else "2026-06-30"
 
     symbol_dfs = {}
     for idx, sym in enumerate(UNIVERSE_60, 1):
@@ -501,49 +497,38 @@ def main():
             symbol_dfs[sym] = df
             print(f"[{idx:02d}/{len(UNIVERSE_60)}] {sym}: {len(df)} bars")
 
-    sized_orders, day_lookup = precompute_orb5_entries(symbol_dfs, nf_ctx)
+    valid_by_date, day_lookup = precompute_orb5(symbol_dfs, nf_ctx)
 
-    lines = [
-        f"V7 EXIT & V-REVERSAL PROTECTION TEST — ORB5_PRO ({len(symbol_dfs)}/60 stocks | Split: {mid_date})",
-        "Goal: Compare Baseline EOD vs Breakeven / Trail / VWAP(hlc3) / Fixed Target / Early Exit",
-        "=" * 124,
+    GRID = [
+        ("A1_IMM920_EX0930_R500", "IMMED_920", "09:25", "R500", 3, False),
+        ("A2_IMM920_EX0935_R500", "IMMED_920", "09:30", "R500", 3, False),
+        ("A3_DLY925_EX0935_R500", "DELAY_925", "09:30", "R500", 3, False),
+        ("A4_TRG_EX0935_R500",    "PEND_TRIG", "09:30", "R500", 3, False),
+        ("A5_IMM920_EX0945_R500", "IMMED_920", "09:40", "R500", 3, False),
+        ("A6_IMM920_EX1000_R500", "IMMED_920", "09:55", "R500", 3, False),
+        ("B1_IMM920_0935_R1000x2","IMMED_920", "09:30", "R1000", 2, False),
+        ("B2_IMM920_0935_R1500x1","IMMED_920", "09:30", "R1500", 1, False),
+        ("B3_IMM920_0935_FULL4X", "IMMED_920", "09:30", "FULL4X", 1, False),
+        ("B4_IMM920_0935_FULL5X", "IMMED_920", "09:30", "FULL5X", 1, False),
+        ("B5_DLY925_0935_FULL4X", "DELAY_925", "09:30", "FULL4X", 1, False),
+        ("B6_TRG_0935_FULL4X",    "PEND_TRIG", "09:30", "FULL4X", 1, False),
+        ("C1_V7_VWAP11A_R500",    "PEND_TRIG", "15:10", "R500", 3, True),
+        ("C2_V7_VWAP11A_R1000x2", "PEND_TRIG", "15:10", "R1000", 2, True),
+        ("C3_BASE_EOD_R500",      "PEND_TRIG", "15:10", "R500", 3, False),
     ]
 
-    best_05_trades = {}
-    for slip, stag in [(0.0005, "0.05% Heavy"), (0.0010, "0.10% Brutal")]:
+    lines = [
+        f"V8 SCALP (09:20->09:35) + HIGH QTY TEST — ORB5_PRO ({len(symbol_dfs)}/60 stocks | Split: {mid_date})",
+        "Note: 09:30 bar close = exact 09:35 AM exit | IMM920 = instant 09:20 | DLY925 = realistic manual delay",
+        "=" * 145,
+    ]
+
+    for slip, stag in [(0.0005, "0.05% Heavy/Realistic"), (0.0010, "0.10% Brutal")]:
         lines.append(f"--- SLIPPAGE: {stag} per leg ---")
-        for cfg in EXIT_MODES:
-            label = cfg[0]
-            tr_list = []
-            for od in sized_orders:
-                r = simulate_exit(day_lookup[(od["sym"], od["date"])], od["trig"], od["sl"], od["qty"], slip, cfg)
-                if r:
-                    r["date"] = od["date"]
-                    r["sym"] = od["sym"]
-                    tr_list.append(r)
-            lines.append(summarize(label, tr_list, mid_date))
-            if slip == 0.0005:
-                best_05_trades[label] = tr_list
-
-    lines.append("=" * 124)
-    lines.append("MONTHLY NET P&L @ 0.05%/leg: BASE_EOD vs BE_1.0R vs VWAP_2BAR vs TGT_2.0R")
-    picks = ["01_BASE_EOD_1510", "03_BE_at_1.0R", "07_VWAP_2BAR", "10_TGT_2.0R"]
-    yms = {}
-    all_ym = set()
-    for p in picks:
-        d = pd.DataFrame(best_05_trades.get(p, []))
-        if not d.empty:
-            s = d.groupby(d["date"].str.slice(0, 7))["net"].sum()
-            yms[p] = s
-            all_ym.update(s.index)
-        else:
-            yms[p] = pd.Series(dtype=float)
-
-    for ym in sorted(all_ym):
-        lines.append(
-            f"{ym} | BASE:{yms[picks[0]].get(ym,0.0):+7.0f} | BE_1.0R:{yms[picks[1]].get(ym,0.0):+7.0f} | "
-            f"VWAP_2BAR:{yms[picks[2]].get(ym,0.0):+7.0f} | TGT_2.0R:{yms[picks[3]].get(ym,0.0):+7.0f}"
-        )
+        for cfg in GRID:
+            lbl, em, eb, sm, mt, vw = cfg
+            df_r = run_config(valid_by_date, day_lookup, slip, em, eb, sm, mt, vw)
+            lines.append(fmt_row(lbl, df_r, mid_date))
 
     report = "\n".join(lines)
     print("\n" + report)
