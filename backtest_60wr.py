@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-ALL-IN-ONE V6 AUDIT + FULL STRESS TEST (hb15m_long_live.py + orb_strict_live.py)
-Single 60-stock run (~5.5 min) covering:
-  1) Exact 1-to-1 Audit @ 3 Slippage Levels (0.025% Base | 0.05% Heavy | 0.10% Brutal)
-     + H1/H2 Split + Top-3 Outlier Removal (NoTop3)
-  2) Live Delay Torture Test (+1 Bar / 5-min Late Entry) + Exit Split (TGT/SL/EOD)
-  3) Parameter Plateau Anti-Overfit Check for BOTH HB_15M and ORB5_PRO
-  4) Month-by-Month Net P&L Table (ORB5_PRO vs HB15M R250/R500 vs Clean Combo)
+V7 EXIT & REVERSAL PROTECTION TEST — ORB5_PRO SHORT (Exact 60 Stocks, 1-Year Fyers 5m)
+Tests whether Breakeven Trail, VWAP (hlc3) Exit, Fixed Target, or Early Time Exit
+fixes V-shaped intraday reversals (like LUPIN 17-Dec & Oct-Dec 2026 chop) WITHOUT
+destroying full-year profitability.
+
+Reports BOTH Full-Year (H1/H2, No3, DD, LS) AND Recent 3M (Oct-Dec) Net P&L
+at 0.05%/leg (Heavy) and 0.10%/leg (Brutal) slippage.
 """
 import os
 import math
@@ -25,6 +25,7 @@ from fyers_apiv3 import fyersModel
 
 # ===================== CONFIG =====================
 CAPITAL = float(os.getenv("CAPITAL", "27000"))
+RISK_RS = float(os.getenv("RISK_RS", "500"))
 MIS_LEV = 5.0
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "350"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.35"))
@@ -134,7 +135,7 @@ def get_fyers_client():
             headers={"Authorization": f"Bearer {bearer}"},
             json={
                 "fyers_id": fy_id, "app_id": app_base, "redirect_uri": REDIRECT_URI,
-                "appType": app_type, "code_challenge": "", "state": "bt6s", "scope": "",
+                "appType": app_type, "code_challenge": "", "state": "bt7", "scope": "",
                 "nonce": "", "response_type": "code", "create_cookie": True,
             },
             timeout=20,
@@ -216,19 +217,14 @@ def build_nifty_context(nf_df: pd.DataFrame) -> dict:
     for d, g in nf_df.groupby("date_str"):
         g = g.sort_values("dt")
         bar0 = g[g["time_str"] == "09:15"]
-        bar2 = g[g["time_str"] == "09:25"]
         if prev_close is not None and len(bar0) == 1:
             c920 = float(bar0["close"].iloc[0])
-            c930 = float(bar2["close"].iloc[0]) if len(bar2) == 1 else c920
-            ctx[d] = {
-                "chg_920_pct": (c920 - prev_close) / prev_close * 100.0,
-                "chg_930_pct": (c930 - prev_close) / prev_close * 100.0,
-            }
+            ctx[d] = (c920 - prev_close) / prev_close * 100.0
         prev_close = float(g["close"].iloc[-1])
     return ctx
 
 
-# ===================== COSTS & EXECUTION =====================
+# ===================== COSTS =====================
 def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
     buy_val = qty * buy_px
     sell_val = qty * sell_px
@@ -242,80 +238,9 @@ def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
     return brok + stt + exch + sebi + stamp + gst
 
 
-def execute_pending(day_df, start_idx, side, trig_px, sl_px, tgt_px, qty, slip_pct, cutoff, eod_time="15:10"):
-    if start_idx >= len(day_df) - 1:
-        return None
-    fill_idx = raw_fill = None
-    for j in range(start_idx, len(day_df) - 1):
-        row = day_df.iloc[j]
-        if row["time_str"] >= cutoff:
-            return None
-        o, h, l = float(row["open"]), float(row["high"]), float(row["low"])
-        if side == "LONG":
-            if o >= trig_px:
-                fill_idx, raw_fill = j, o
-                break
-            if h >= trig_px:
-                fill_idx, raw_fill = j, trig_px
-                break
-        else:
-            if o <= trig_px:
-                fill_idx, raw_fill = j, o
-                break
-            if l <= trig_px:
-                fill_idx, raw_fill = j, trig_px
-                break
-    if fill_idx is None:
-        return None
-
-    if (side == "LONG" and raw_fill <= sl_px) or (side == "SHORT" and raw_fill >= sl_px):
-        return None
-
-    entry_px = raw_fill * (1.0 + slip_pct if side == "LONG" else 1.0 - slip_pct)
-    exit_px = None
-    reason = "EOD"
-
-    for j in range(fill_idx, len(day_df)):
-        row = day_df.iloc[j]
-        hi, lo, cl = float(row["high"]), float(row["low"]), float(row["close"])
-        if side == "LONG":
-            if lo <= sl_px:
-                exit_px, reason = sl_px * (1.0 - slip_pct), "SL"
-                break
-            if tgt_px is not None and hi >= tgt_px:
-                exit_px, reason = tgt_px * (1.0 - slip_pct), "TGT"
-                break
-        else:
-            if hi >= sl_px:
-                exit_px, reason = sl_px * (1.0 + slip_pct), "SL"
-                break
-            if tgt_px is not None and lo <= tgt_px:
-                exit_px, reason = tgt_px * (1.0 + slip_pct), "TGT"
-                break
-
-        if row["time_str"] >= eod_time:
-            exit_px = cl * (1.0 - slip_pct if side == "LONG" else 1.0 + slip_pct)
-            reason = "EOD"
-            break
-
-    if exit_px is None:
-        cl = float(day_df["close"].iloc[-1])
-        exit_px = cl * (1.0 - slip_pct if side == "LONG" else 1.0 + slip_pct)
-
-    if side == "LONG":
-        gross = (exit_px - entry_px) * qty
-        charges = fyers_intraday_charges(qty, entry_px, exit_px)
-    else:
-        gross = (entry_px - exit_px) * qty
-        charges = fyers_intraday_charges(qty, exit_px, entry_px)
-
-    return {"gross": gross, "charges": charges, "net": gross - charges, "reason": reason}
-
-
-# ===================== FEATURE PRECOMPUTATION =====================
-def precompute_features(symbol_dfs: dict):
-    hb_feats = {}
-    orb_feats = {}
+# ===================== EXACT ORB5_PRO CANDIDATES + SESSION VWAP =====================
+def precompute_orb5_entries(symbol_dfs: dict, nf_ctx: dict):
+    by_date = {}
     day_lookup = {}
 
     for sym, df in symbol_dfs.items():
@@ -323,56 +248,20 @@ def precompute_features(symbol_dfs: dict):
         if len(dates) < 10:
             continue
         groups = {d: g.sort_values("dt").reset_index(drop=True) for d, g in df.groupby("date_str")}
-
-        daily_rows = []
         v5_hist = []
-        v15_hist = []
+        prev_close = None
 
         for d in dates:
-            day_df = groups[d]
+            day_df = groups[d].copy()
+            tp = (day_df["high"] + day_df["low"] + day_df["close"]) / 3.0
+            cum_v = day_df["volume"].cumsum().replace(0, np.nan)
+            day_df["vwap"] = (tp * day_df["volume"]).cumsum() / cum_v
             day_lookup[(sym, d)] = day_df
 
             bar0 = day_df[day_df["time_str"] == "09:15"]
-            ib15 = day_df[day_df["time_str"].isin(["09:15", "09:20", "09:25"])]
-            has_bar0 = len(bar0) == 1
-            has_ib15 = len(ib15) == 3
+            v0 = float(bar0["volume"].iloc[0]) if len(bar0) == 1 else 0.0
 
-            if has_ib15 and len(daily_rows) >= 7 and len(v15_hist) >= 5:
-                prev_close = daily_rows[-1]["c"]
-                if prev_close > 100.0:
-                    trs = []
-                    for idx_r in range(len(daily_rows)):
-                        h_r, l_r = daily_rows[idx_r]["h"], daily_rows[idx_r]["l"]
-                        if idx_r == 0:
-                            trs.append(h_r - l_r)
-                        else:
-                            pc_r = daily_rows[idx_r - 1]["c"]
-                            trs.append(max(h_r - l_r, abs(h_r - pc_r), abs(l_r - pc_r)))
-                    atr14 = float(np.mean(trs[-14:]))
-                    atr_pct = (atr14 / prev_close) * 100.0
-                    v15_avg = float(np.mean(v15_hist[-14:]))
-
-                    if v15_avg > 0 and atr14 > 0:
-                        or_o = float(ib15["open"].iloc[0])
-                        or_c = float(ib15["close"].iloc[-1])
-                        or_h = float(ib15["high"].max())
-                        or_l = float(ib15["low"].min())
-                        or_rng = or_h - or_l
-                        if or_rng > 0 and or_c > or_o:
-                            body_ratio = (or_c - or_o) / or_rng
-                            rvol15 = float(ib15["volume"].sum()) / v15_avg
-                            entry = tick_round(or_h, "up")
-                            sl = tick_round(max(or_l, entry - 0.55 * atr14), "down")
-                            if sl < entry:
-                                sl_pct = (entry - sl) / entry * 100.0
-                                if 0.75 <= sl_pct <= 3.50:
-                                    hb_feats.setdefault(d, []).append({
-                                        "sym": sym, "entry": entry, "sl": sl, "sl_pct": sl_pct,
-                                        "rvol": rvol15, "atr_pct": atr_pct, "body": body_ratio,
-                                    })
-
-            if has_bar0 and len(daily_rows) >= 5 and len(v5_hist) >= 5:
-                prev_close = daily_rows[-1]["c"]
+            if prev_close is not None and len(bar0) == 1 and len(v5_hist) >= 5:
                 v5_avg = float(np.mean(v5_hist[-14:]))
                 if prev_close > 100.0 and v5_avg > 0:
                     op = float(bar0["open"].iloc[0])
@@ -381,174 +270,186 @@ def precompute_features(symbol_dfs: dict):
                     cl = float(bar0["close"].iloc[0])
                     rng = hi - lo
                     if rng > 0 and cl < op:
-                        body_ratio = (op - cl) / rng
-                        rvol5 = float(bar0["volume"].iloc[0]) / v5_avg
-                        entry = tick_round(lo, "down")
-                        sl = tick_round(hi, "up")
-                        if sl > entry:
-                            sl_pct = (sl - entry) / entry * 100.0
-                            if 0.40 <= sl_pct <= 3.50:
-                                orb_feats.setdefault(d, []).append({
-                                    "sym": sym, "entry": entry, "sl": sl, "sl_pct": sl_pct,
-                                    "rvol": rvol5, "body": body_ratio,
-                                })
+                        body = (op - cl) / rng
+                        rvol5 = v0 / v5_avg
+                        if body >= 0.45 and rvol5 >= 2.0:
+                            entry = tick_round(lo, "down")
+                            sl = tick_round(hi, "up")
+                            if sl > entry:
+                                sl_pct = (sl - entry) / entry * 100.0
+                                if 0.40 <= sl_pct <= 3.50:
+                                    by_date.setdefault(d, []).append({
+                                        "sym": sym, "entry": entry, "sl": sl, "rvol5": rvol5,
+                                    })
 
-            if has_bar0:
-                v5_hist.append(float(bar0["volume"].iloc[0]))
-            if has_ib15:
-                v15_hist.append(float(ib15["volume"].sum()))
+            if v0 > 0:
+                v5_hist.append(v0)
             if len(day_df):
-                daily_rows.append({
-                    "h": float(day_df["high"].max()),
-                    "l": float(day_df["low"].min()),
-                    "c": float(day_df["close"].iloc[-1]),
-                })
+                prev_close = float(day_df["close"].iloc[-1])
 
-    return hb_feats, orb_feats, day_lookup
-
-
-def size_exact(cands: list, side: str, risk_rs: float, avail_margin: float = CAPITAL, max_trades: int = 3):
-    ranked = sorted(cands, key=lambda x: -x["rvol"])
-    used_margin = 0.0
-    sized = []
-    skipped_high_px = 0
-
-    for item in ranked:
-        if len(sized) >= max_trades:
-            break
-        rps = (item["entry"] - item["sl"]) if side == "LONG" else (item["sl"] - item["entry"])
-        if rps <= 0:
+    sized_orders = []
+    for d in sorted(nf_ctx.keys()):
+        if nf_ctx[d] >= 0.20:
             continue
-        raw_qty = int(risk_rs / rps)
-        if raw_qty < 1:
-            if rps <= risk_rs * 1.15:
-                ideal_qty = 1
-            else:
-                skipped_high_px += 1
+        cands = sorted(by_date.get(d, []), key=lambda x: -x["rvol5"])
+        used_margin = 0.0
+        taken = 0
+        for item in cands:
+            if taken >= 3:
+                break
+            rps = item["sl"] - item["entry"]
+            if rps <= 0:
                 continue
-        else:
-            ideal_qty = raw_qty
+            raw_qty = int(RISK_RS / rps)
+            if raw_qty < 1:
+                if rps <= RISK_RS * 1.15:
+                    ideal_qty = 1
+                else:
+                    continue
+            else:
+                ideal_qty = raw_qty
 
-        rem_margin = max(0.0, avail_margin - used_margin)
-        max_qty = int((rem_margin * MIS_LEV) / item["entry"])
-        if max_qty < 1:
-            continue
-        qty = min(max_qty, ideal_qty)
-        used_margin += (item["entry"] * qty) / MIS_LEV
-        out = dict(item)
-        out["qty"] = qty
-        sized.append(out)
+            rem_margin = max(0.0, CAPITAL - used_margin)
+            max_qty = int((rem_margin * MIS_LEV) / item["entry"])
+            if max_qty < 1:
+                continue
+            qty = min(max_qty, ideal_qty)
+            used_margin += (item["entry"] * qty) / MIS_LEV
+            taken += 1
+            sized_orders.append({
+                "date": d, "sym": item["sym"], "trig": item["entry"],
+                "sl": item["sl"], "qty": qty,
+            })
 
-    return sized, used_margin, skipped_high_px
-
-
-def run_hb_param(hb_feats, day_lookup, nf_ctx, slip_pct, risk_rs=500.0,
-                 atr_min=2.2, rvol_min=2.0, body_min=0.45, nf_min=0.10, rr=None, delay_bars=0):
-    trades = []
-    skips = 0
-    for d in sorted(nf_ctx.keys()):
-        if nf_ctx[d]["chg_930_pct"] < nf_min:
-            continue
-        cands = [
-            x for x in hb_feats.get(d, [])
-            if x["atr_pct"] >= atr_min and x["rvol"] >= rvol_min and x["body"] >= body_min
-        ]
-        picks, _, sk = size_exact(cands, "LONG", risk_rs, CAPITAL, 3)
-        skips += sk
-        for p in picks:
-            tgt = tick_round(p["entry"] + rr * (p["entry"] - p["sl"]), "up") if rr else None
-            tr = execute_pending(
-                day_lookup[(p["sym"], d)], 3 + delay_bars, "LONG",
-                p["entry"], p["sl"], tgt, p["qty"], slip_pct, "11:00",
-            )
-            if tr:
-                tr.update({"date": d, "sym": p["sym"]})
-                trades.append(tr)
-    return pd.DataFrame(trades), skips
+    return sized_orders, day_lookup
 
 
-def run_orb_param(orb_feats, day_lookup, nf_ctx, slip_pct, risk_rs=500.0,
-                  rvol_min=2.0, body_min=0.45, nf_max=0.20, delay_bars=0):
-    trades = []
-    for d in sorted(nf_ctx.keys()):
-        if nf_ctx[d]["chg_920_pct"] >= nf_max:
-            continue
-        cands = [
-            x for x in orb_feats.get(d, [])
-            if x["rvol"] >= rvol_min and x["body"] >= body_min
-        ]
-        picks, _, _ = size_exact(cands, "SHORT", risk_rs, CAPITAL, 3)
-        for p in picks:
-            tr = execute_pending(
-                day_lookup[(p["sym"], d)], 1 + delay_bars, "SHORT",
-                p["entry"], p["sl"], None, p["qty"], slip_pct, "10:30",
-            )
-            if tr:
-                tr.update({"date": d, "sym": p["sym"]})
-                trades.append(tr)
-    return pd.DataFrame(trades)
+# ===================== EXIT ENGINE =====================
+EXIT_MODES = [
+    # (label, be_trig_r, be_lock_r, trail_step_r, tgt_r, vwap_consec, vwap_after, eod_time)
+    ("01_BASE_EOD_1510", None, None, None, None, 0, None, "15:10"),
+    ("02_BE_at_0.7R",    0.70, 0.00, None, None, 0, None, "15:10"),
+    ("03_BE_at_1.0R",    1.00, 0.00, None, None, 0, None, "15:10"),
+    ("04_BE_1.0R+0.2L",  1.00, 0.20, None, None, 0, None, "15:10"),
+    ("05_TRAIL_1R_STEP", 1.00, 0.00, 0.50, None, 0, None, "15:10"),
+    ("06_VWAP_1BAR",     None, None, None, None, 1, "09:25", "15:10"),
+    ("07_VWAP_2BAR",     None, None, None, None, 2, "09:25", "15:10"),
+    ("08_VWAP_2BAR_11A", None, None, None, None, 2, "11:00", "15:10"),
+    ("09_TGT_1.5R",      None, None, None, 1.50, 0, None, "15:10"),
+    ("10_TGT_2.0R",      None, None, None, 2.00, 0, None, "15:10"),
+    ("11_TGT_2.5R",      None, None, None, 2.50, 0, None, "15:10"),
+    ("12_EARLY_1230",    None, None, None, None, 0, None, "12:30"),
+    ("13_EARLY_1400",    None, None, None, None, 0, None, "14:00"),
+    ("14_BE0.8+VWAP2",   0.80, 0.00, None, None, 2, "09:25", "15:10"),
+    ("15_BE1.0+TGT2.0",  1.00, 0.00, None, 2.00, 0, None, "15:10"),
+]
 
 
-def run_combos(hb_feats, orb_feats, day_lookup, nf_ctx, slip_pct):
-    exact_both = []
-    clean_split = []
-    overlap_days = 0
+def simulate_exit(day_df, trig_px, orig_sl, qty, slip_pct, cfg):
+    _, be_trig_r, be_lock_r, trail_step_r, tgt_r, vwap_consec, vwap_after, eod_time = cfg
 
-    for d in sorted(nf_ctx.keys()):
-        n920 = nf_ctx[d]["chg_920_pct"]
-        n930 = nf_ctx[d]["chg_930_pct"]
+    fill_idx = raw_fill = None
+    for j in range(1, len(day_df) - 1):
+        row = day_df.iloc[j]
+        if row["time_str"] >= "10:30":
+            return None
+        o, l = float(row["open"]), float(row["low"])
+        if o <= trig_px:
+            fill_idx, raw_fill = j, o
+            break
+        if l <= trig_px:
+            fill_idx, raw_fill = j, trig_px
+            break
+    if fill_idx is None or raw_fill >= orig_sl:
+        return None
 
-        orb_c = [x for x in orb_feats.get(d, []) if x["rvol"] >= 2.0 and x["body"] >= 0.45] if n920 < 0.20 else []
-        hb_010 = [x for x in hb_feats.get(d, []) if x["atr_pct"] >= 2.2 and x["rvol"] >= 2.0 and x["body"] >= 0.45] if n930 >= 0.10 else []
-        hb_020 = [x for x in hb_feats.get(d, []) if x["atr_pct"] >= 2.2 and x["rvol"] >= 2.0 and x["body"] >= 0.45] if n930 >= 0.20 else []
+    r_pt = orig_sl - raw_fill
+    if r_pt <= 0:
+        return None
 
-        if orb_c and hb_010:
-            overlap_days += 1
+    entry_px = raw_fill * (1.0 - slip_pct)
+    cur_sl = orig_sl
+    tgt_px = (raw_fill - tgt_r * r_pt) if tgt_r else None
 
-        orb_picks, orb_used, _ = size_exact(orb_c, "SHORT", 500.0, CAPITAL, 3)
-        orb_tr = []
-        for p in orb_picks:
-            tr = execute_pending(day_lookup[(p["sym"], d)], 1, "SHORT", p["entry"], p["sl"], None, p["qty"], slip_pct, "10:30")
-            if tr:
-                tr.update({"date": d, "sym": p["sym"]})
-                orb_tr.append(tr)
+    be_armed = False
+    max_fav_r = 0.0
+    vwap_cnt = 0
+    exit_px = None
+    reason = "EOD"
 
-        exact_both.extend(orb_tr)
-        rem_m = max(0.0, CAPITAL - orb_used)
-        if hb_010 and rem_m >= 1000.0:
-            hb_picks, _, _ = size_exact(hb_010, "LONG", 250.0, rem_m, 3)
-            for p in hb_picks:
-                tr = execute_pending(day_lookup[(p["sym"], d)], 3, "LONG", p["entry"], p["sl"], None, p["qty"], slip_pct, "11:00")
-                if tr:
-                    tr.update({"date": d, "sym": p["sym"]})
-                    exact_both.append(tr)
+    for j in range(fill_idx, len(day_df)):
+        row = day_df.iloc[j]
+        t_str = row["time_str"]
+        hi = float(row["high"])
+        lo = float(row["low"])
+        cl = float(row["close"])
+        vw = float(row["vwap"]) if not pd.isna(row["vwap"]) else cl
 
-        if orb_tr:
-            clean_split.extend(orb_tr)
-        elif hb_020:
-            hb_picks, _, _ = size_exact(hb_020, "LONG", 500.0, CAPITAL, 3)
-            for p in hb_picks:
-                tr = execute_pending(day_lookup[(p["sym"], d)], 3, "LONG", p["entry"], p["sl"], None, p["qty"], slip_pct, "11:00")
-                if tr:
-                    tr.update({"date": d, "sym": p["sym"]})
-                    clean_split.append(tr)
+        if hi >= cur_sl:
+            exit_px = cur_sl * (1.0 + slip_pct)
+            reason = "BE/TRL" if cur_sl < orig_sl else "SL"
+            break
 
-    return pd.DataFrame(exact_both), pd.DataFrame(clean_split), overlap_days
+        if tgt_px is not None and lo <= tgt_px:
+            exit_px = tgt_px * (1.0 + slip_pct)
+            reason = "TGT"
+            break
+
+        if t_str >= eod_time:
+            exit_px = cl * (1.0 + slip_pct)
+            reason = "TIME"
+            break
+
+        if vwap_consec > 0 and j > fill_idx and t_str >= vwap_after:
+            if cl > vw:
+                vwap_cnt += 1
+                if vwap_cnt >= vwap_consec:
+                    exit_px = cl * (1.0 + slip_pct)
+                    reason = "VWAP"
+                    break
+            else:
+                vwap_cnt = 0
+
+        # Update Breakeven / Step Trail AFTER bar close (zero intrabar lookahead)
+        bar_fav_r = (raw_fill - lo) / r_pt
+        if bar_fav_r > max_fav_r:
+            max_fav_r = bar_fav_r
+
+        if be_trig_r is not None and not be_armed and max_fav_r >= be_trig_r:
+            new_sl = raw_fill - (be_lock_r or 0.0) * r_pt
+            if new_sl < cur_sl:
+                cur_sl = new_sl
+                be_armed = True
+
+        if trail_step_r is not None and be_armed:
+            steps = math.floor((max_fav_r - 1.0) / trail_step_r)
+            if steps >= 1:
+                lock_r = steps * trail_step_r
+                new_sl = raw_fill - lock_r * r_pt
+                if new_sl < cur_sl:
+                    cur_sl = new_sl
+
+    if exit_px is None:
+        exit_px = float(day_df["close"].iloc[-1]) * (1.0 + slip_pct)
+
+    gross = (entry_px - exit_px) * qty
+    charges = fyers_intraday_charges(qty, exit_px, entry_px)
+    return {"net": gross - charges, "charges": charges, "reason": reason}
 
 
-def calc_metrics(df: pd.DataFrame, mid_date: str) -> dict:
-    if df.empty:
-        return {"n": 0}
+def summarize(label: str, trades: list, mid_date: str) -> str:
+    if not trades:
+        return f"{label:17s} | NO TRADES"
+    df = pd.DataFrame(trades)
     n = len(df)
     wr = 100.0 * (df["net"] > 0).sum() / n
     pos = float(df.loc[df["net"] > 0, "net"].sum())
     neg = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
     pf = pos / neg if neg > 0 else 9.99
     net = float(df["net"].sum())
-    chg = float(df["charges"].sum())
+
     eq = df["net"].cumsum()
     dd = float((eq - eq.cummax()).min())
-
     max_ls = cur_ls = 0
     for v in df["net"]:
         if v <= 0:
@@ -559,34 +460,17 @@ def calc_metrics(df: pd.DataFrame, mid_date: str) -> dict:
 
     h1 = float(df.loc[df["date"] < mid_date, "net"].sum())
     h2 = float(df.loc[df["date"] >= mid_date, "net"].sum())
+    q4 = float(df.loc[df["date"] >= "2026-10-01", "net"].sum())
 
     df_no3 = df.sort_values("net", ascending=False).iloc[3:] if n > 10 else df
-    net_no3 = float(df_no3["net"].sum())
-    pos_no3 = float(df_no3.loc[df_no3["net"] > 0, "net"].sum())
-    neg_no3 = abs(float(df_no3.loc[df_no3["net"] <= 0, "net"].sum()))
-    pf_no3 = pos_no3 / neg_no3 if neg_no3 > 0 else 9.99
+    no3 = float(df_no3["net"].sum())
 
     ym_pnl = df.groupby(df["date"].str.slice(0, 7))["net"].sum()
     gm = f"{int((ym_pnl > 0).sum())}/{len(ym_pnl)}"
 
-    return {
-        "n": n, "wr": wr, "pf": pf, "net": net, "chg": chg, "dd": dd, "ls": max_ls,
-        "h1": h1, "h2": h2, "gm": gm, "net_no3": net_no3, "pf_no3": pf_no3,
-        "sl_pct": 100.0 * (df["reason"] == "SL").sum() / n,
-        "tgt_pct": 100.0 * (df["reason"] == "TGT").sum() / n,
-        "eod_pct": 100.0 * (df["reason"] == "EOD").sum() / n,
-        "ym_pnl": ym_pnl,
-    }
-
-
-def fmt_row(label: str, m: dict) -> str:
-    if m.get("n", 0) == 0:
-        return f"{label:20s} | NO TRADES"
-    ok = "PASS" if (m["pf"] >= 1.25 and m["h1"] > 0 and m["h2"] > 0 and m["net_no3"] > 0) else "FAIL"
     return (
-        f"{label:20s} | N:{m['n']:3d} | WR:{m['wr']:4.1f}% | PF:{m['pf']:4.2f} | Net:{m['net']:+7.0f} | "
-        f"Chg:{m['chg']/m['n']:3.0f} | H1:{m['h1']:+6.0f} H2:{m['h2']:+6.0f} | "
-        f"NoTop3:{m['net_no3']:+6.0f}(PF{m['pf_no3']:4.2f}) | GM:{m['gm']:5s} | DD:{m['dd']:6.0f} | LS:{m['ls']:2d} | {ok}"
+        f"{label:17s} | N:{n:3d} | WR:{wr:4.1f}% | PF:{pf:4.2f} | Net:{net:+7.0f} | "
+        f"H1:{h1:+6.0f} H2:{h2:+6.0f} | Oct-Dec:{q4:+6.0f} | No3:{no3:+6.0f} | GM:{gm:5s} | DD:{dd:6.0f} | LS:{max_ls:2d}"
     )
 
 
@@ -617,89 +501,48 @@ def main():
             symbol_dfs[sym] = df
             print(f"[{idx:02d}/{len(UNIVERSE_60)}] {sym}: {len(df)} bars")
 
-    hb_feats, orb_feats, day_lookup = precompute_features(symbol_dfs)
+    sized_orders, day_lookup = precompute_orb5_entries(symbol_dfs, nf_ctx)
 
     lines = [
-        f"ALL-IN-ONE V6 AUDIT + FULL STRESS TEST ({len(symbol_dfs)}/60 stocks | Split: {mid_date})",
-        "Gate: Net PF>=1.25, BOTH H1>0 & H2>0, Profitable even WITHOUT Top-3 trades",
-        "=" * 130,
-        "1) SLIPPAGE STRESS (0.025% Base | 0.05% Heavy | 0.10% Brutal)",
+        f"V7 EXIT & V-REVERSAL PROTECTION TEST — ORB5_PRO ({len(symbol_dfs)}/60 stocks | Split: {mid_date})",
+        "Goal: Compare Baseline EOD vs Breakeven / Trail / VWAP(hlc3) / Fixed Target / Early Exit",
+        "=" * 124,
     ]
 
-    saved_05 = {}
-    meta_added = False
-    for slip, stag in [(0.00025, "0.025% Base"), (0.0005, "0.05% Heavy"), (0.0010, "0.10% Brutal")]:
+    best_05_trades = {}
+    for slip, stag in [(0.0005, "0.05% Heavy"), (0.0010, "0.10% Brutal")]:
         lines.append(f"--- SLIPPAGE: {stag} per leg ---")
-        df_hb250, sk250 = run_hb_param(hb_feats, day_lookup, nf_ctx, slip, risk_rs=250.0)
-        df_hb500, sk500 = run_hb_param(hb_feats, day_lookup, nf_ctx, slip, risk_rs=500.0)
-        df_hb020, _ = run_hb_param(hb_feats, day_lookup, nf_ctx, slip, risk_rs=500.0, nf_min=0.20)
-        df_hb20r, _ = run_hb_param(hb_feats, day_lookup, nf_ctx, slip, risk_rs=500.0, rr=2.0)
-        df_orb = run_orb_param(orb_feats, day_lookup, nf_ctx, slip, risk_rs=500.0)
-        df_both, df_clean, ov_days = run_combos(hb_feats, orb_feats, day_lookup, nf_ctx, slip)
-
-        if not meta_added:
-            lines.insert(2, f"Diagnostics: Overlap Days (ORB+HB) = {ov_days} | High-Px Skips (R250 vs R500) = {sk250} vs {sk500}")
-            meta_added = True
-
-        batch = [
-            ("HB15M_EXACT_R250", df_hb250),
-            ("HB15M_EXACT_R500", df_hb500),
-            ("HB15M_NF020_R500", df_hb020),
-            ("HB15M_TGT20R_500", df_hb20r),
-            ("ORB5_PRO_EXACT_60", df_orb),
-            ("COMBO_EXACT_BOTH", df_both),
-            ("COMBO_CLEAN_SPLIT", df_clean),
-        ]
-        for nm, df_x in batch:
-            m = calc_metrics(df_x, mid_date)
-            lines.append(fmt_row(nm, m))
+        for cfg in EXIT_MODES:
+            label = cfg[0]
+            tr_list = []
+            for od in sized_orders:
+                r = simulate_exit(day_lookup[(od["sym"], od["date"])], od["trig"], od["sl"], od["qty"], slip, cfg)
+                if r:
+                    r["date"] = od["date"]
+                    r["sym"] = od["sym"]
+                    tr_list.append(r)
+            lines.append(summarize(label, tr_list, mid_date))
             if slip == 0.0005:
-                saved_05[nm] = m
+                best_05_trades[label] = tr_list
 
-    # 2) +5 MIN LATE ENTRY STRESS & EXIT BREAKDOWN
-    lines.append("=" * 130)
-    lines.append("2) +5 MIN LATE ENTRY STRESS & EXIT BREAKDOWN @ 0.05%/leg")
-    df_hb250_d1, _ = run_hb_param(hb_feats, day_lookup, nf_ctx, 0.0005, risk_rs=250.0, delay_bars=1)
-    df_hb500_d1, _ = run_hb_param(hb_feats, day_lookup, nf_ctx, 0.0005, risk_rs=500.0, delay_bars=1)
-    df_orb_d1 = run_orb_param(orb_feats, day_lookup, nf_ctx, 0.0005, risk_rs=500.0, delay_bars=1)
-    lines.append(fmt_row("HB15M_R250_+5mLate", calc_metrics(df_hb250_d1, mid_date)))
-    lines.append(fmt_row("HB15M_R500_+5mLate", calc_metrics(df_hb500_d1, mid_date)))
-    lines.append(fmt_row("ORB5_PRO_+5mLate", calc_metrics(df_orb_d1, mid_date)))
-    for nm in ["HB15M_EXACT_R250", "HB15M_EXACT_R500", "ORB5_PRO_EXACT_60"]:
-        m = saved_05[nm]
-        if m.get("n", 0) > 0:
-            lines.append(f"EXITS {nm:18s} | SL:{m['sl_pct']:4.1f}% | TGT:{m['tgt_pct']:4.1f}% | EOD(15:10):{m['eod_pct']:4.1f}%")
+    lines.append("=" * 124)
+    lines.append("MONTHLY NET P&L @ 0.05%/leg: BASE_EOD vs BE_1.0R vs VWAP_2BAR vs TGT_2.0R")
+    picks = ["01_BASE_EOD_1510", "03_BE_at_1.0R", "07_VWAP_2BAR", "10_TGT_2.0R"]
+    yms = {}
+    all_ym = set()
+    for p in picks:
+        d = pd.DataFrame(best_05_trades.get(p, []))
+        if not d.empty:
+            s = d.groupby(d["date"].str.slice(0, 7))["net"].sum()
+            yms[p] = s
+            all_ym.update(s.index)
+        else:
+            yms[p] = pd.Series(dtype=float)
 
-    # 3) PARAMETER PLATEAU CHECK (ANTI-OVERFIT)
-    lines.append("=" * 130)
-    lines.append("3) PARAMETER PLATEAU CHECK @ 0.05%/leg (HB_15M R500 & ORB5_PRO R500)")
-    for atr_m, rv_m, bd_m in [(2.0, 1.8, 0.40), (2.2, 1.8, 0.45), (2.2, 2.0, 0.45), (2.5, 2.0, 0.45), (2.2, 2.2, 0.50)]:
-        d_p, _ = run_hb_param(hb_feats, day_lookup, nf_ctx, 0.0005, risk_rs=500.0, atr_min=atr_m, rvol_min=rv_m, body_min=bd_m)
-        m = calc_metrics(d_p, mid_date)
+    for ym in sorted(all_ym):
         lines.append(
-            f"HB_15M ATR>={atr_m:.1f} RV>={rv_m:.1f} Bd>={int(bd_m*100)}% | "
-            f"N:{m.get('n',0):3d} WR:{m.get('wr',0):4.1f}% PF:{m.get('pf',0):4.2f} Net:{m.get('net',0):+7.0f} H1:{m.get('h1',0):+6.0f} H2:{m.get('h2',0):+6.0f}"
-        )
-    for nf_m, rv_m, bd_m in [(0.00, 2.0, 0.45), (0.20, 1.8, 0.40), (0.20, 2.0, 0.45), (0.20, 2.2, 0.50), (0.40, 2.0, 0.45)]:
-        d_p = run_orb_param(orb_feats, day_lookup, nf_ctx, 0.0005, risk_rs=500.0, rvol_min=rv_m, body_min=bd_m, nf_max=nf_m)
-        m = calc_metrics(d_p, mid_date)
-        lines.append(
-            f"ORB5_P NF<{nf_m:+.2f} RV>={rv_m:.1f} Bd>={int(bd_m*100)}% | "
-            f"N:{m.get('n',0):3d} WR:{m.get('wr',0):4.1f}% PF:{m.get('pf',0):4.2f} Net:{m.get('net',0):+7.0f} H1:{m.get('h1',0):+6.0f} H2:{m.get('h2',0):+6.0f}"
-        )
-
-    # 4) MONTHLY NET P&L TABLE
-    lines.append("=" * 130)
-    lines.append("4) MONTHLY NET P&L @ 0.05%/leg (ORB5_PRO | HB_R250 | HB_R500 | CLEAN_COMBO)")
-    ym_orb = saved_05["ORB5_PRO_EXACT_60"].get("ym_pnl", pd.Series(dtype=float))
-    ym_h25 = saved_05["HB15M_EXACT_R250"].get("ym_pnl", pd.Series(dtype=float))
-    ym_h50 = saved_05["HB15M_EXACT_R500"].get("ym_pnl", pd.Series(dtype=float))
-    ym_cmb = saved_05["COMBO_CLEAN_SPLIT"].get("ym_pnl", pd.Series(dtype=float))
-    all_ym = sorted(set(ym_orb.index) | set(ym_h25.index) | set(ym_h50.index) | set(ym_cmb.index))
-    for ym in all_ym:
-        lines.append(
-            f"{ym} | ORB5_PRO:{ym_orb.get(ym,0.0):+7.0f} | HB_R250:{ym_h25.get(ym,0.0):+7.0f} | "
-            f"HB_R500:{ym_h50.get(ym,0.0):+7.0f} | CLEAN_COMBO:{ym_cmb.get(ym,0.0):+7.0f}"
+            f"{ym} | BASE:{yms[picks[0]].get(ym,0.0):+7.0f} | BE_1.0R:{yms[picks[1]].get(ym,0.0):+7.0f} | "
+            f"VWAP_2BAR:{yms[picks[2]].get(ym,0.0):+7.0f} | TGT_2.0R:{yms[picks[3]].get(ym,0.0):+7.0f}"
         )
 
     report = "\n".join(lines)
