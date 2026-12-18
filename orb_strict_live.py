@@ -18,6 +18,7 @@ CAPITAL = float(os.getenv("CAPITAL", "27000") or "27000")
 RISK_RS = float(os.getenv("RISK_RS", "500") or "500")
 MIS_LEV = float(os.getenv("MIS_LEV", "5.0") or "5.0")
 NF_MAX = float(os.getenv("NF_MAX", "0.20") or "0.20")
+NF_5D_DOWN_GATE = os.getenv("NF_5D_DOWN_GATE", "1").strip() == "1"  # V9 A8 Gate
 MIN_RVOL5 = float(os.getenv("MIN_RVOL5", "2.0") or "2.0")
 MIN_BODY = float(os.getenv("MIN_BODY", "0.45") or "0.45")
 MIN_SL_PCT = float(os.getenv("MIN_SL_PCT", "0.40") or "0.40")
@@ -46,7 +47,6 @@ MAX_RATE_LIMIT_HITS = 2
 
 
 def nse_tick_size(price):
-    # Safe for both 0.01 and 0.05 ticks below ₹1,000, and exact NSE slabs above ₹1,000
     p = float(price)
     if p < 1000.0:
         return 0.05
@@ -298,7 +298,7 @@ def resolve_target_date_and_nifty(fyers, is_scheduled):
 
     ndf = None
     for attempt in range(max_tries):
-        raw, status = fetch_5m(fyers, "NSE:NIFTY50-INDEX", datetime.now(IST), lookback_days=15)
+        raw, status = fetch_5m(fyers, "NSE:NIFTY50-INDEX", datetime.now(IST), lookback_days=25)
         ndf = prepare_bars(raw)
         if ndf is not None:
             today_bars = ndf[ndf["date"] == today]
@@ -327,34 +327,46 @@ def resolve_target_date_and_nifty(fyers, is_scheduled):
         mode_tag = "LIVE 09:20 SCAN" if (check_now.hour < 11) else f"TEST SCAN ({today})"
     else:
         if is_scheduled:
-            return None, None, None, "HOLIDAY"
+            return None, None, "HOLIDAY"
         target_date = valid_dates[-1]
         mode_tag = f"MANUAL TEST ({target_date})"
 
     prev_dates = sorted([d for d in ndf["date"].unique().tolist() if d < target_date])
-    if not prev_dates:
-        raise RuntimeError(f"No previous trading day found before {target_date}.")
-    prev_date = prev_dates[-1]
+    if len(prev_dates) < 5:
+        raise RuntimeError(f"Need >=5 prior Nifty trading days for A8 check, got {len(prev_dates)}.")
 
-    prev_close = float(ndf.loc[ndf["date"] == prev_date, "close"].iloc[-1])
+    daily_closes = [float(ndf.loc[ndf["date"] == d, "close"].iloc[-1]) for d in prev_dates]
+    prev_close = daily_closes[-1]
+    close_5d_ago = daily_closes[-5]
+    nf_5d_chg = (prev_close - close_5d_ago) / close_5d_ago * 100.0
+    nf_5d_down = prev_close < close_5d_ago
+
     t_row = ndf[(ndf["date"] == target_date) & (ndf["smin"] == 555)]
     n_0920 = float(t_row["close"].iloc[-1])
     n_chg = (n_0920 - prev_close) / prev_close * 100.0
 
-    return target_date, n_chg, n_0920, mode_tag
+    nf_info = {
+        "n_0920": n_0920,
+        "n_chg": n_chg,
+        "prev_close": prev_close,
+        "close_5d_ago": close_5d_ago,
+        "nf_5d_chg": nf_5d_chg,
+        "nf_5d_down": nf_5d_down,
+    }
+    return target_date, nf_info, mode_tag
 
 
-def has_target_orb_bar(df, target_date):
+def has_target_5m_bar(df, target_date):
     if df is None or df.empty:
         return False
-    sub = df[df["date"] == target_date]
-    return (not sub.empty) and (sub["smin"] == 555).any()
+    sub = df[(df["date"] == target_date) & (df["smin"] == 555)]
+    return not sub.empty
 
 
 def evaluate_stock(sym, df, target_date):
-    if not has_target_orb_bar(df, target_date):
+    if not has_target_5m_bar(df, target_date):
         return None
-    t_bar = df[(df["date"] == target_date) & (df["smin"] == 555)].iloc[0]
+    t_row = df[(df["date"] == target_date) & (df["smin"] == 555)].iloc[0]
 
     hist = df[df["date"] < target_date]
     if hist.empty:
@@ -367,19 +379,18 @@ def evaluate_stock(sym, df, target_date):
     if prev_close <= 100.0:
         return None
 
-    v5_hist = hist[hist["smin"] == 555].groupby("date")["volume"].sum().sort_index()
+    v5_hist = hist[hist["smin"] == 555].groupby("date")["volume"].first().sort_index()
     if len(v5_hist) < 5:
         return None
     v5_avg = float(v5_hist.tail(14).mean())
     if pd.isna(v5_avg) or v5_avg <= 0:
         return None
 
-    op = float(t_bar["open"])
-    hi = float(t_bar["high"])
-    low = float(t_bar["low"])
-    cl = float(t_bar["close"])
-    vol = float(t_bar["volume"])
-    rng = hi - low
+    op = float(t_row["open"])
+    hi = float(t_row["high"])
+    lo = float(t_row["low"])
+    cl = float(t_row["close"])
+    rng = hi - lo
     if rng <= 0 or cl >= op:
         return None
 
@@ -387,11 +398,11 @@ def evaluate_stock(sym, df, target_date):
     if body_ratio < MIN_BODY:
         return None
 
-    rvol5 = vol / v5_avg
+    rvol5 = float(t_row["volume"]) / v5_avg
     if rvol5 < MIN_RVOL5:
         return None
 
-    entry = tick_round(low, "down")
+    entry = tick_round(lo, "down")
     sl = tick_round(hi, "up")
     if sl <= entry:
         return None
@@ -467,7 +478,7 @@ def main():
 
     if gh_event == "schedule" and start_ist.weekday() < 5 and start_smin > LATE_CUTOFF_MIN:
         msg = (
-            f"⚠️ <b>ORB5_PRO SHORT — LATE RUN SKIPPED</b>\n"
+            f"⚠️ <b>ORB5_PRO SHORT (A8) — LATE RUN SKIPPED</b>\n"
             f"🕒 Triggered at <code>{start_ist.strftime('%H:%M IST')}</code> (cutoff 09:40 IST).\n"
             f"<i>Skipped to avoid stale 09:20 triggers.</i>"
         )
@@ -480,11 +491,11 @@ def main():
         token = get_fyers_token()
         fyers = fyersModel.FyersModel(client_id=app_id, token=token, log_path="")
 
-        target_date, n_chg, n_0920, mode_tag = resolve_target_date_and_nifty(fyers, is_scheduled)
+        target_date, nf_info, mode_tag = resolve_target_date_and_nifty(fyers, is_scheduled)
         if mode_tag == "HOLIDAY":
             now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
             msg = (
-                f"⚠️ <b>ORB5_PRO SHORT — SCAN SKIPPED</b>\n"
+                f"⚠️ <b>ORB5_PRO SHORT (A8) — SCAN SKIPPED</b>\n"
                 f"🕒 <code>{now_str}</code>\n"
                 f"09:15 Nifty bar not available (NSE Holiday or Fyers feed lag)."
             )
@@ -492,17 +503,40 @@ def main():
             send_telegram(msg)
             return
 
-        print(f"[{mode_tag}] Date: {target_date} | Nifty50 09:20: {n_0920:.2f} ({n_chg:+.2f}%) | Gate < +{NF_MAX:.2f}%")
+        n_0920 = nf_info["n_0920"]
+        n_chg = nf_info["n_chg"]
+        nf_5d_chg = nf_info["nf_5d_chg"]
+        nf_5d_down = nf_info["nf_5d_down"]
 
-        if n_chg >= NF_MAX:
+        print(
+            f"[{mode_tag}] Date: {target_date} | Nifty 09:20: {n_0920:.2f} ({n_chg:+.2f}%) | "
+            f"Nifty 5D: {nf_5d_chg:+.2f}% ({'DOWN' if nf_5d_down else 'UP'})"
+        )
+
+        # Gate 1: V9 A8 — Nifty 5-Day Downtrend
+        if NF_5D_DOWN_GATE and not nf_5d_down:
             msg = (
-                f"🔴 <b>ORB5_PRO SHORT — {html.escape(mode_tag)}</b>\n"
+                f"🔴 <b>ORB5_PRO SHORT (A8) — {html.escape(mode_tag)}</b>\n"
                 f"📅 Date: <code>{target_date}</code>\n"
                 f"📊 Nifty 50 (09:20): <b>{n_0920:,.2f} ({n_chg:+.2f}%)</b>\n"
-                f"⛔ <b>NO TRADE</b> — Nifty &gt;= +{NF_MAX:.2f}% bearish gate.\n"
-                f"<i>Wait for 09:30 AM HB_15M LONG scanner.</i>"
+                f"📈 Nifty 5-Day Trend: <b>{nf_5d_chg:+.2f}% (UP)</b>\n"
+                f"⛔ <b>NO TRADE (A8 Gate)</b> — Nifty is NOT in 5-day downtrend.\n"
+                f"<i>Protecting capital from bull-regime V-shaped short traps.</i>"
             )
-            print("NO TRADE: Nifty filter not met.")
+            print("NO TRADE: A8 Nifty 5-day downtrend gate not met.")
+            send_telegram(msg)
+            return
+
+        # Gate 2: Intraday Nifty < +0.20%
+        if n_chg >= NF_MAX:
+            msg = (
+                f"🔴 <b>ORB5_PRO SHORT (A8) — {html.escape(mode_tag)}</b>\n"
+                f"📅 Date: <code>{target_date}</code>\n"
+                f"📊 Nifty 50 (09:20): <b>{n_0920:,.2f} ({n_chg:+.2f}%)</b>\n"
+                f"📉 Nifty 5-Day Trend: <b>{nf_5d_chg:+.2f}% (DOWN)</b> ✅\n"
+                f"⛔ <b>NO TRADE</b> — Nifty &gt;= +{NF_MAX:.2f}% intraday gate."
+            )
+            print("NO TRADE: Nifty intraday filter not met.")
             send_telegram(msg)
             return
 
@@ -529,7 +563,7 @@ def main():
             if df is None:
                 api_fail += 1
                 continue
-            if not has_target_orb_bar(df, target_date):
+            if not has_target_5m_bar(df, target_date):
                 missing_bar_syms.append(sym)
                 continue
             scanned += 1
@@ -551,7 +585,7 @@ def main():
                 if df is None:
                     api_fail += 1
                     continue
-                if not has_target_orb_bar(df, target_date):
+                if not has_target_5m_bar(df, target_date):
                     still_missing += 1
                     continue
                 scanned += 1
@@ -575,11 +609,11 @@ def main():
             extra = f"\n⚠️ Skipped (risk/margin): {html.escape(', '.join(skipped))}" if skipped else ""
             msg = (
                 f"{header_warn}"
-                f"🔴 <b>ORB5_PRO SHORT — {html.escape(mode_tag)}</b>\n"
+                f"🔴 <b>ORB5_PRO SHORT (A8) — {html.escape(mode_tag)}</b>\n"
                 f"📅 Date: <code>{target_date}</code>\n"
-                f"📊 Nifty 50 (09:20): <b>{n_0920:,.2f} ({n_chg:+.2f}%)</b> ✅\n"
+                f"📊 Nifty: <b>{n_chg:+.2f}%</b> | 5D: <b>{nf_5d_chg:+.2f}%</b> ✅\n"
                 f"🔎 Scanned: {html.escape(scan_note)}\n"
-                f"⚪ <b>NO TRADE</b> — 0 stocks passed (Red Body &gt;= {int(MIN_BODY*100)}%, RVOL &gt;= {MIN_RVOL5}x, SL {MIN_SL_PCT}-{MAX_SL_PCT}%).{extra}"
+                f"⚪ <b>NO TRADE</b> — 0 stocks passed (RVOL &gt;= {MIN_RVOL5}x, Body &gt;= {int(MIN_BODY*100)}%).{extra}"
             )
             send_telegram(msg)
             return
@@ -590,8 +624,8 @@ def main():
         if header_warn:
             lines.append(header_warn.strip())
         lines.extend([
-            f"🔴 <b>ORB5_PRO SHORT (EOD) — {html.escape(mode_tag)}</b>",
-            f"📅 Date: <code>{target_date}</code> | Nifty: <b>{n_chg:+.2f}%</b> ✅",
+            f"🔴 <b>ORB5_PRO SHORT (A8 + VWAP11A) — {html.escape(mode_tag)}</b>",
+            f"📅 Date: <code>{target_date}</code> | Nifty: <b>{n_chg:+.2f}%</b> | 5D: <b>{nf_5d_chg:+.2f}%</b> ✅",
             f"🔎 Scanned: {html.escape(scan_note)}",
             f"💰 Sizing: Risk <b>₹{int(RISK_RS)}</b> | {html.escape(bal_label)} (5x est.)",
             "━━━━━━━━━━━━━━━━━━━━",
@@ -617,8 +651,8 @@ def main():
         lines.extend([
             "━━━━━━━━━━━━━━━━━━━━",
             "⏰ <b>Cutoff:</b> Cancel untriggered at <b>10:30 AM</b>",
-            "🏁 <b>Exit:</b> No target/trail — square-off at <b>03:14 PM</b>",
-            "ℹ️ <i>Verify exact Req Margin on Fyers order screen (some high-beta stocks get &lt;5x).</i>",
+            "📉 <b>V7 Exit:</b> After <b>11:00 AM</b>, exit if <b>2 consecutive 5m bars close above Session VWAP (hlc3)</b>",
+            "🏁 <b>Final EOD:</b> Square-off at <b>03:12 PM</b> (avoid 03:20 RMS penalty)",
         ])
         msg = "\n".join(lines)
         print(msg)
@@ -626,7 +660,7 @@ def main():
 
     except Exception as e:
         err_txt = html.escape(str(e)[:300])
-        send_telegram(f"❌ <b>ORB5_PRO SHORT Scanner Error</b>\n<code>{err_txt}</code>")
+        send_telegram(f"❌ <b>ORB5_PRO SHORT (A8) Scanner Error</b>\n<code>{err_txt}</code>")
         raise
 
 
