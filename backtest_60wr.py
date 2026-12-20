@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 """
-V12 "BEAT ORB5_PRO A8" CHALLENGER LAB (60 NSE Stocks, 1Y Real Fyers 5m Data)
-Benchmark to Beat: 00_CHAMP_ORB5_A8 (V9 Winner: Nifty 5D-Down + ORB5 Short + 11:00 AM 2-Bar VWAP Exit)
+PHASE-1 QUANT X-RAY & FEATURE DISCOVERY LAB (60 NSE Stocks, 1Y Real Fyers 5m)
+STRICT ANTI-OVERFITTING PROTOCOL:
+  - First 50% of trading days = H1 DISCOVERY SET (all X-Ray tables computed strictly on H1)
+  - Second 50% of trading days = H2 BLIND LOCKBOX (untouched in Phase-1; reserved for Phase-2 blind test)
 
-Tests 5 GENUINELY NEW Institutional Price-Action Challengers (ZERO lagging EMAs, ZERO lookahead):
-  C1 — Cross-Sectional Relative Weakness Short (09:30 / 09:45):
-       Ranks all 60 stocks by (Stock %chg - Nifty %chg) + RVOL15 + Close near Day Low (< VWAP)
-  C2 — Gap-Up Exhaustion / Supply Trap Fade Short (09:30-11:00):
-       Overnight Gap-Up (+1.0% to +5.5%) failing below VWAP & breaking 15m Low (works even on UP/flat days)
-  C3 — Volatility Compression + PDL / 5D-Low Breakdown Short (09:30-11:00):
-       Tight prev-day range (< 0.90x 10d Avg Range) OR 5-Day Low breakdown with volume expansion
-  C4 — Midday VWAP Dead-Cat Bounce Rejection Short (10:00-12:30):
-       Waits out chaotic 09:15-10:00 open; shorts weak stocks (<= -0.8%) rejecting Session VWAP with tight bounce SL
-  C5 — Next-Gen ORB5 Upgrades:
-       - C5A: Rank ORB5 by Relative Weakness (instead of pure RVOL5)
-       - C5B: A4 + A8 Double Confluence (Stock 5D-Down AND Nifty 5D-Down)
-       - C5C: Tiered Risk Adaptive A8 (Rs 750 when Stock+Nifty BOTH 5D-Down, Rs 350 when Nifty-only 5D-Down)
-       - C5D: Tiered Risk A4 OR A8 (Rs 700 on double confluence, Rs 400 on single)
-       - C5E: Nifty 3-Day Down regime filter
-
-Evaluates EVERY challenger on 0.05% (Heavy) & 0.10% (Brutal) slippage, +5m Late Entry stress,
-H1/H2, Oct-Dec, NoTop3, Green Months, Max DD, and Return/DD Ratio (RoDD).
+X-Ray Modules (Zero Lagging EMAs, Zero Lookahead):
+  1) ORB5_PRO Winner vs SL-Loser Anatomy (what actually separates winners from V-reversal traps)
+  2) Daily ATR(14) Exhaustion Curve (Short Continuation fuel vs Oversold Capitulation Long bounce)
+  3) 60-Stock Real-Time Internal Market Breadth (% of 60 stocks < VWAP) vs Nifty 5D-Down (A8)
+  4) Institutional Sector Contagion (Lone Wolf vs Sector-Wide Basket Liquidation)
+  5) 10:00 AM Institutional TWAP Footprint (VWAP Pinning % + Down-Volume Dominance)
+  6) Afternoon Exit Clock & MIS Short-Covering Curve (13:30 -> 15:10)
+  7) H1 Portfolio Preview: Raw Structural Hypotheses vs A8 Benchmark (0.05% & 0.10% slippage)
 """
 import os
 import math
@@ -63,8 +55,26 @@ UNIVERSE_60 = [
     "PERSISTENT", "COFORGE", "POLYCAB", "DIXON", "LUPIN", "TVSMOTOR", "CHOLAFIN",
 ]
 
+SECTOR_MAP = {
+    "HDFCBANK": "FIN", "ICICIBANK": "FIN", "SBIN": "FIN", "KOTAKBANK": "FIN",
+    "AXISBANK": "FIN", "INDUSINDBK": "FIN", "PNB": "FIN", "BANKBARODA": "FIN",
+    "BAJFINANCE": "FIN", "BAJAJFINSV": "FIN", "CHOLAFIN": "FIN",
+    "SBILIFE": "FIN", "HDFCLIFE": "FIN",
+    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "WIPRO": "IT",
+    "TECHM": "IT", "PERSISTENT": "IT", "COFORGE": "IT", "ECLERX": "IT",
+    "MARUTI": "AUTO", "M&M": "AUTO", "EICHERMOT": "AUTO", "HEROMOTOCO": "AUTO", "TVSMOTOR": "AUTO",
+    "TATASTEEL": "METAL", "JSWSTEEL": "METAL", "HINDALCO": "METAL", "VEDL": "METAL", "COALINDIA": "METAL",
+    "SUNPHARMA": "PHARMA", "DRREDDY": "PHARMA", "CIPLA": "PHARMA", "LUPIN": "PHARMA",
+    "RELIANCE": "ENERGY", "ONGC": "ENERGY", "BPCL": "ENERGY", "NTPC": "ENERGY", "POWERGRID": "ENERGY",
+    "LT": "INFRA", "BEL": "INFRA", "HAL": "INFRA", "POLYCAB": "INFRA",
+    "ULTRACEMCO": "INFRA", "GRASIM": "INFRA", "AMBUJACEM": "INFRA", "DLF": "INFRA", "LINDEINDIA": "INFRA",
+    "ITC": "CONS", "HINDUNILVR": "CONS", "NESTLEIND": "CONS", "ASIANPAINT": "CONS",
+    "TITAN": "CONS", "TRENT": "CONS", "DIXON": "CONS",
+    "ADANIENT": "OTHER", "ADANIPORTS": "OTHER", "BHARTIARTL": "OTHER", "IRCTC": "OTHER",
+}
 
-# ===================== TICK HELPERS =====================
+
+# ===================== TICK & COSTS =====================
 def nse_tick_size(price: float) -> float:
     p = float(price)
     if p < 1000.0:
@@ -88,7 +98,33 @@ def tick_round(price: float, mode: str = "nearest") -> float:
     return round(round(units) * tick, 2)
 
 
-# ===================== FYERS LOGIN =====================
+def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
+    buy_val = qty * buy_px
+    sell_val = qty * sell_px
+    turnover = buy_val + sell_val
+    brok = min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val)
+    stt = 0.00025 * sell_val
+    exch = 0.0000307 * turnover
+    sebi = 0.000001 * turnover
+    stamp = 0.00003 * buy_val
+    gst = 0.18 * (brok + exch + sebi)
+    return brok + stt + exch + sebi + stamp + gst
+
+
+def calc_qty(entry_px: float, sl_px: float, side: str, risk_rs: float, rem_margin: float) -> int:
+    rps = (entry_px - sl_px) if side == "LONG" else (sl_px - entry_px)
+    if rps <= 0 or entry_px <= 0:
+        return 0
+    raw = int(risk_rs / rps)
+    if raw < 1:
+        ideal = 1 if rps <= risk_rs * 1.15 else 0
+    else:
+        ideal = raw
+    max_q = int((rem_margin * MIS_LEV) / entry_px)
+    return min(max_q, ideal) if max_q >= 1 else 0
+
+
+# ===================== FYERS LOGIN & FETCH =====================
 def _b64(s: str) -> str:
     return base64.b64encode(s.encode("utf-8")).decode("utf-8")
 
@@ -149,7 +185,7 @@ def get_fyers_client():
             headers={"Authorization": f"Bearer {bearer}"},
             json={
                 "fyers_id": fy_id, "app_id": app_base, "redirect_uri": REDIRECT_URI,
-                "appType": app_type, "code_challenge": "", "state": "bt12", "scope": "",
+                "appType": app_type, "code_challenge": "", "state": "xray1", "scope": "",
                 "nonce": "", "response_type": "code", "create_cookie": True,
             },
             timeout=20,
@@ -172,7 +208,6 @@ def get_fyers_client():
     return fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
 
 
-# ===================== DATA FETCH =====================
 def fetch_symbol_5m(fyers, fy_sym: str, lookback_days: int) -> pd.DataFrame:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = fy_sym.replace(":", "_").replace("&", "_")
@@ -223,6 +258,7 @@ def fetch_symbol_5m(fyers, fy_sym: str, lookback_days: int) -> pd.DataFrame:
     return df
 
 
+# ===================== CORE FEATURE BUILDER (STRICTLY CAUSAL) =====================
 def build_nifty_ctx(nf_df: pd.DataFrame) -> dict:
     ctx = {}
     if nf_df.empty:
@@ -233,18 +269,16 @@ def build_nifty_ctx(nf_df: pd.DataFrame) -> dict:
         g = g.sort_values("dt").reset_index(drop=True)
         b915 = g[g["time_str"] == "09:15"]
         b925 = g[g["time_str"] == "09:25"]
-        b940 = g[g["time_str"] == "09:40"]
+        b955 = g[g["time_str"] == "09:55"]
         if prev_c is not None and len(b915) == 1 and len(closes) >= 5:
             c920 = float(b915["close"].iloc[0])
             c930 = float(b925["close"].iloc[0]) if len(b925) == 1 else c920
-            c945 = float(b940["close"].iloc[0]) if len(b940) == 1 else c930
+            c1000 = float(b955["close"].iloc[0]) if len(b955) == 1 else c930
             ctx[d] = {
                 "chg_920": (c920 - prev_c) / prev_c * 100.0,
                 "chg_930": (c930 - prev_c) / prev_c * 100.0,
-                "chg_945": (c945 - prev_c) / prev_c * 100.0,
+                "chg_1000": (c1000 - prev_c) / prev_c * 100.0,
                 "nf_5d_down": prev_c < closes[-5],
-                "nf_5d_up": prev_c >= closes[-5],
-                "nf_3d_down": prev_c < closes[-3],
             }
         dc = float(g["close"].iloc[-1])
         closes.append(dc)
@@ -252,98 +286,22 @@ def build_nifty_ctx(nf_df: pd.DataFrame) -> dict:
     return ctx
 
 
-# ===================== COSTS & SIZING =====================
-def fyers_intraday_charges(qty: int, buy_px: float, sell_px: float) -> float:
-    buy_val = qty * buy_px
-    sell_val = qty * sell_px
-    turnover = buy_val + sell_val
-    brok = min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val)
-    stt = 0.00025 * sell_val
-    exch = 0.0000307 * turnover
-    sebi = 0.000001 * turnover
-    stamp = 0.00003 * buy_val
-    gst = 0.18 * (brok + exch + sebi)
-    return brok + stt + exch + sebi + stamp + gst
-
-
-def calc_qty(entry_px: float, sl_px: float, risk_rs: float, rem_margin: float) -> int:
-    rps = sl_px - entry_px
-    if rps <= 0 or entry_px <= 0:
-        return 0
-    raw = int(risk_rs / rps)
-    if raw < 1:
-        if rps <= risk_rs * 1.15:
-            ideal = 1
-        else:
-            return 0
-    else:
-        ideal = raw
-    max_q = int((rem_margin * MIS_LEV) / entry_px)
-    return min(max_q, ideal) if max_q >= 1 else 0
-
-
-# ===================== UNIFIED SHORT SIMULATOR =====================
-def sim_short_exit(day_df, fill_idx, raw_fill, sl_px, qty, slip_pct,
-                   vwap_after="11:00", eod_time="15:10", tgt_px=None):
-    if fill_idx is None or fill_idx >= len(day_df) - 1 or raw_fill >= sl_px:
-        return None
-    entry_px = raw_fill * (1.0 - slip_pct)
-    exit_px = None
-    reason = "EOD"
-    vwap_cnt = 0
-
-    for j in range(fill_idx, len(day_df)):
-        row = day_df.iloc[j]
-        t_str = row["time_str"]
-        hi = float(row["high"])
-        lo = float(row["low"])
-        cl = float(row["close"])
-        vw = float(row["vwap"]) if not pd.isna(row["vwap"]) else cl
-
-        if hi >= sl_px:
-            exit_px, reason = sl_px * (1.0 + slip_pct), "SL"
-            break
-        if tgt_px is not None and lo <= tgt_px:
-            exit_px, reason = tgt_px * (1.0 + slip_pct), "TGT"
-            break
-        if t_str >= eod_time:
-            exit_px, reason = cl * (1.0 + slip_pct), "EOD"
-            break
-        if vwap_after and j > fill_idx and t_str >= vwap_after:
-            if cl > vw:
-                vwap_cnt += 1
-                if vwap_cnt >= 2:
-                    exit_px, reason = cl * (1.0 + slip_pct), "VWAP"
-                    break
-            else:
-                vwap_cnt = 0
-
-    if exit_px is None:
-        exit_px = float(day_df["close"].iloc[-1]) * (1.0 + slip_pct)
-
-    gross = (entry_px - exit_px) * qty
-    charges = fyers_intraday_charges(qty, exit_px, entry_px)
-    return {"net": gross - charges, "charges": charges, "reason": reason}
-
-
-# ===================== PRECOMPUTE ALL CHALLENGER SIGNALS =====================
-def precompute_challengers(symbol_dfs: dict, nf_ctx: dict):
-    sig_orb5 = {}
-    sig_cs930 = {}
-    sig_cs945 = {}
-    sig_gapfade = {}
-    sig_nr_pdl = {}
-    sig_midvwap = {}
+def build_universe_features(symbol_dfs: dict, nf_ctx: dict):
     day_lookup = {}
+    snap_by_date = {}
+    orb5_by_date = {}
+    twap_by_date = {}
+    cap_by_date = {}
 
     for sym, df in symbol_dfs.items():
+        sec = SECTOR_MAP.get(sym, "OTHER")
         dates = sorted(df["date_str"].unique())
-        if len(dates) < 15:
+        if len(dates) < 20:
             continue
         groups = {d: g.sort_values("dt").reset_index(drop=True) for d, g in df.groupby("date_str")}
 
         daily_hist = []
-        v5_hist, v15_hist, v30_hist = [], [], []
+        v5_hist, v15_hist, v45_hist = [], [], []
 
         for d in dates:
             day_df = groups[d].copy()
@@ -352,176 +310,294 @@ def precompute_challengers(symbol_dfs: dict, nf_ctx: dict):
             day_df["vwap"] = (tp * day_df["volume"]).cumsum() / cum_v
             day_lookup[(sym, d)] = day_df
 
-            bar0 = day_df[day_df["time_str"] == "09:15"]
+            b915 = day_df[day_df["time_str"] == "09:15"]
             ib15 = day_df[day_df["time_str"].isin(["09:15", "09:20", "09:25"])]
-            ib30 = day_df[(day_df["time_str"] >= "09:15") & (day_df["time_str"] <= "09:40")]
+            ib45 = day_df[(day_df["time_str"] >= "09:15") & (day_df["time_str"] <= "09:55")]
 
-            v5_t = float(bar0["volume"].iloc[0]) if len(bar0) == 1 else 0.0
+            v5_t = float(b915["volume"].iloc[0]) if len(b915) == 1 else 0.0
             v15_t = float(ib15["volume"].sum()) if len(ib15) == 3 else 0.0
-            v30_t = float(ib30["volume"].sum()) if len(ib30) == 6 else 0.0
+            v45_t = float(ib45["volume"].sum()) if len(ib45) == 9 else 0.0
 
-            if (d in nf_ctx and len(daily_hist) >= 10 and len(v5_hist) >= 5
-                    and len(v15_hist) >= 5 and len(bar0) == 1 and len(ib15) == 3):
-                nf = nf_ctx[d]
+            if (d in nf_ctx and len(daily_hist) >= 14 and len(v5_hist) >= 5
+                    and len(v15_hist) >= 5 and len(b915) == 1 and len(ib15) == 3):
                 prev_c = daily_hist[-1]["c"]
                 prev_l = daily_hist[-1]["l"]
-                prev_rng = daily_hist[-1]["rng"]
-                avg_rng10 = float(np.mean([x["rng"] for x in daily_hist[-10:]]))
-                low_5d = min(x["l"] for x in daily_hist[-5:])
+                prev_h = daily_hist[-1]["h"]
+                atr14 = float(np.mean([x["tr"] for x in daily_hist[-14:]]))
+                atr14_pct = (atr14 / prev_c * 100.0) if prev_c > 0 else 0.0
+                prev_rng_atr = ((prev_h - prev_l) / atr14) if atr14 > 0 else 1.0
                 stock_5d_down = prev_c < daily_hist[-5]["c"]
 
                 v5_avg = float(np.mean(v5_hist[-14:]))
                 v15_avg = float(np.mean(v15_hist[-14:]))
-                v30_avg = float(np.mean(v30_hist[-14:])) if len(v30_hist) >= 5 else 0.0
+                v45_avg = float(np.mean(v45_hist[-14:])) if len(v45_hist) >= 5 else 0.0
 
-                if prev_c > 100.0 and v5_avg > 0 and v15_avg > 0:
-                    # ---- BENCHMARK & C5: ORB5_PRO ----
-                    op0 = float(bar0["open"].iloc[0])
-                    hi0 = float(bar0["high"].iloc[0])
-                    lo0 = float(bar0["low"].iloc[0])
-                    cl0 = float(bar0["close"].iloc[0])
+                if prev_c > 100.0 and atr14 > 0 and v5_avg > 0 and v15_avg > 0:
+                    op0 = float(b915["open"].iloc[0])
+                    hi0 = float(b915["high"].iloc[0])
+                    lo0 = float(b915["low"].iloc[0])
+                    cl0 = float(b915["close"].iloc[0])
+                    vw0 = float(b915["vwap"].iloc[0])
                     rng0 = hi0 - lo0
+
+                    o15 = float(ib15["open"].iloc[0])
+                    c15 = float(ib15["close"].iloc[-1])
+                    vw15 = float(ib15["vwap"].iloc[-1])
+                    rvol15 = v15_t / v15_avg
+
+                    c45 = float(ib45["close"].iloc[-1]) if len(ib45) == 9 else c15
+                    vw45 = float(ib45["vwap"].iloc[-1]) if len(ib45) == 9 else vw15
+
+                    snap_by_date.setdefault(d, []).append({
+                        "sym": sym, "sec": sec,
+                        "red_920": cl0 < op0, "blw_pc_920": cl0 < prev_c, "blw_vw_920": cl0 < vw0,
+                        "blw_vw_930": c15 < vw15, "red_930": c15 < o15,
+                        "blw_vw_1000": c45 < vw45, "chg_930": (c15 - prev_c) / prev_c * 100.0,
+                        "chg_1000": (c45 - prev_c) / prev_c * 100.0,
+                    })
+
+                    # 1) ORB5_PRO Candidate + Rich Microstructure Features
                     if rng0 > 0 and cl0 < op0:
                         body0 = (op0 - cl0) / rng0
                         rvol5 = v5_t / v5_avg
                         if body0 >= 0.45 and rvol5 >= 2.0:
                             en = tick_round(lo0, "down")
                             sl = tick_round(hi0, "up")
-                            if sl > en and 0.40 <= (sl - en) / en * 100.0 <= 3.50:
-                                stk_chg920 = (cl0 - prev_c) / prev_c * 100.0
-                                rw920 = nf["chg_920"] - stk_chg920
-                                sig_orb5.setdefault(d, []).append({
-                                    "sym": sym, "trig": en, "sl": sl,
-                                    "rvol5": rvol5, "rw920": rw920,
-                                    "stock_5d_down": stock_5d_down,
-                                    "start_idx": 1, "cutoff": "10:30",
-                                })
-
-                    # ---- 15m Opening Block ----
-                    o15 = float(ib15["open"].iloc[0])
-                    h15 = float(ib15["high"].max())
-                    l15 = float(ib15["low"].min())
-                    c15 = float(ib15["close"].iloc[-1])
-                    vw15 = float(ib15["vwap"].iloc[-1])
-                    rvol15 = v15_t / v15_avg
-                    rng15 = h15 - l15
-
-                    # ---- C1A: Cross-Sectional Relative Weakness @ 09:30 ----
-                    stk_chg930 = (c15 - prev_c) / prev_c * 100.0
-                    rw930 = nf["chg_930"] - stk_chg930
-                    if rng15 > 0 and rvol15 >= 1.5 and c15 < vw15 and c15 < o15 and rw930 >= 0.70:
-                        if (c15 - l15) / rng15 <= 0.30:
-                            en = tick_round(l15, "down")
-                            sl = tick_round(h15, "up")
-                            if sl > en and 0.40 <= (sl - en) / en * 100.0 <= 3.00:
-                                sig_cs930.setdefault(d, []).append({
-                                    "sym": sym, "trig": en, "sl": sl,
-                                    "rank": rw930 * min(rvol15, 4.0), "rw": rw930,
-                                    "rvol": rvol15, "stock_5d_down": stock_5d_down,
-                                    "start_idx": 3, "cutoff": "11:00",
-                                })
-
-                    # ---- C1B: Cross-Sectional Relative Weakness @ 09:45 ----
-                    if len(ib30) == 6 and v30_avg > 0:
-                        o30 = float(ib30["open"].iloc[0])
-                        h30 = float(ib30["high"].max())
-                        l30 = float(ib30["low"].min())
-                        c30 = float(ib30["close"].iloc[-1])
-                        vw30 = float(ib30["vwap"].iloc[-1])
-                        rvol30 = v30_t / v30_avg
-                        rng30 = h30 - l30
-                        stk_chg945 = (c30 - prev_c) / prev_c * 100.0
-                        rw945 = nf["chg_945"] - stk_chg945
-                        if rng30 > 0 and rvol30 >= 1.4 and c30 < vw30 and c30 < o30 and rw945 >= 1.00:
-                            if (c30 - l30) / rng30 <= 0.25:
-                                en = tick_round(l30, "down")
-                                sl = tick_round(h30, "up")
-                                if sl > en and 0.40 <= (sl - en) / en * 100.0 <= 3.00:
-                                    sig_cs945.setdefault(d, []).append({
-                                        "sym": sym, "trig": en, "sl": sl,
-                                        "rank": rw945 * min(rvol30, 4.0), "rw": rw945,
+                            if sl > en:
+                                sl_pct = (sl - en) / en * 100.0
+                                if 0.40 <= sl_pct <= 3.50:
+                                    orb5_by_date.setdefault(d, []).append({
+                                        "sym": sym, "sec": sec, "trig": en, "sl": sl,
+                                        "rvol5": rvol5, "body0": body0, "sl_pct": sl_pct,
+                                        "bar0_atr": rng0 / atr14,
+                                        "drop_pc_atr": (prev_c - lo0) / atr14,
+                                        "atr14_pct": atr14_pct, "prev_rng_atr": prev_rng_atr,
+                                        "gap_pct": (op0 - prev_c) / prev_c * 100.0,
                                         "stock_5d_down": stock_5d_down,
-                                        "start_idx": 6, "cutoff": "11:30",
+                                        "pdl_break": lo0 < prev_l,
                                     })
 
-                    # ---- C2: Overnight Gap-Up Exhaustion Fade Short ----
-                    gap_pct = (op0 - prev_c) / prev_c * 100.0
-                    if 1.00 <= gap_pct <= 5.50 and rvol15 >= 1.5 and c15 < vw15 and c15 < o15 and rng15 > 0:
-                        en = tick_round(l15, "down")
-                        sl = tick_round(h15, "up")
-                        if sl > en and 0.40 <= (sl - en) / en * 100.0 <= 3.50:
-                            sig_gapfade.setdefault(d, []).append({
-                                "sym": sym, "trig": en, "sl": sl,
-                                "rank": gap_pct * min(rvol15, 4.0),
-                                "gap_pct": gap_pct, "prev_c": prev_c,
-                                "stock_5d_down": stock_5d_down,
-                                "start_idx": 3, "cutoff": "11:00",
-                            })
+                    # 2) 10:00 AM Institutional TWAP Footprint Candidates
+                    if len(ib45) == 9 and v45_avg > 0 and c45 < vw45 and c45 < prev_c:
+                        rvol45 = v45_t / v45_avg
+                        if rvol45 >= 1.25:
+                            pin_ratio = float((ib45["close"] < ib45["vwap"]).mean())
+                            red_vol = float(ib45.loc[ib45["close"] < ib45["open"], "volume"].sum())
+                            tot_vol = float(ib45["volume"].sum())
+                            dvd = (red_vol / tot_vol) if tot_vol > 0 else 0.0
+                            drop_1000_atr = (prev_c - c45) / atr14
+                            rec_hi = float(ib45.tail(4)["high"].max())
+                            sl_tw = tick_round(max(vw45 * 1.002, rec_hi), "up")
+                            if len(day_df) > 12:
+                                en_tw = float(day_df.iloc[9]["open"])
+                                if sl_tw > en_tw:
+                                    sl_pct = (sl_tw - en_tw) / en_tw * 100.0
+                                    if 0.35 <= sl_pct <= 2.50:
+                                        twap_by_date.setdefault(d, []).append({
+                                            "sym": sym, "sec": sec, "fill_idx": 9,
+                                            "raw_fill": en_tw, "sl": sl_tw, "sl_pct": sl_pct,
+                                            "rvol45": rvol45, "pin_ratio": pin_ratio, "dvd": dvd,
+                                            "drop_atr": drop_1000_atr, "stock_5d_down": stock_5d_down,
+                                            "rw_1000": nf_ctx[d]["chg_1000"] - ((c45 - prev_c) / prev_c * 100.0),
+                                        })
 
-                    # ---- C3: Volatility Compression (NR) / 5D-Low PDL Breakdown ----
-                    is_compressed = (avg_rng10 > 0 and prev_rng <= 0.90 * avg_rng10)
-                    breaks_pdl = (c15 < prev_l)
-                    breaks_5dl = (c15 < low_5d)
-                    if (is_compressed or breaks_5dl) and breaks_pdl and c15 < vw15 and c15 < o15 and rvol15 >= 1.5 and rng15 > 0:
-                        en = tick_round(l15, "down")
-                        sl = tick_round(h15, "up")
-                        if sl > en and 0.40 <= (sl - en) / en * 100.0 <= 3.00:
-                            sig_nr_pdl.setdefault(d, []).append({
-                                "sym": sym, "trig": en, "sl": sl,
-                                "rank": rvol15, "is_nr": is_compressed, "is_5dl": breaks_5dl,
-                                "stock_5d_down": stock_5d_down,
-                                "start_idx": 3, "cutoff": "11:00",
-                            })
-
-                    # ---- C4: Midday Dead-Cat Bounce VWAP Rejection Short (10:00-12:30) ----
-                    if len(ib30) == 6 and float(ib30["close"].iloc[-1]) < float(ib30["vwap"].iloc[-1]):
-                        if (float(ib30["close"].iloc[-1]) - prev_c) / prev_c * 100.0 <= -0.80 and rvol15 >= 1.3:
-                            for j in range(9, len(day_df) - 2):
-                                row = day_df.iloc[j]
-                                t_str = row["time_str"]
-                                if t_str > "12:25":
-                                    break
-                                oj, hj, lj, cj = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
-                                vwj = float(row["vwap"])
-                                if hj >= vwj * 0.9985 and cj < vwj and cj < oj:
-                                    nxt_o = float(day_df.iloc[j + 1]["open"])
-                                    sl_j = tick_round(max(hj, float(day_df.iloc[j - 1]["high"])), "up")
-                                    if sl_j > nxt_o:
-                                        sl_pct = (sl_j - nxt_o) / nxt_o * 100.0
-                                        if 0.35 <= sl_pct <= 2.20:
-                                            sig_midvwap.setdefault(d, []).append({
-                                                "sym": sym, "fill_idx": j + 1, "raw_fill": nxt_o, "sl": sl_j,
-                                                "sig_time": t_str, "rank": rvol15,
-                                                "stock_5d_down": stock_5d_down,
-                                            })
-                                    break
+                    # 3) Capitulation Oversold Exhaustion Mean-Reversion Long (09:30-10:45)
+                    for j in range(3, min(18, len(day_df) - 2)):
+                        row = day_df.iloc[j]
+                        oj, lj, cj = float(row["open"]), float(row["low"]), float(row["close"])
+                        drop_j_atr = (prev_c - lj) / atr14
+                        if drop_j_atr >= 0.80 and cj > oj:
+                            nxt_o = float(day_df.iloc[j + 1]["open"])
+                            run_lo = float(day_df.iloc[:j + 1]["low"].min())
+                            sl_cap = tick_round(run_lo, "down")
+                            if nxt_o > sl_cap:
+                                sl_pct = (nxt_o - sl_cap) / nxt_o * 100.0
+                                if 0.35 <= sl_pct <= 2.50:
+                                    cap_by_date.setdefault(d, []).append({
+                                        "sym": sym, "sec": sec, "fill_idx": j + 1,
+                                        "raw_fill": nxt_o, "sl": sl_cap, "sl_pct": sl_pct,
+                                        "drop_atr": drop_j_atr, "rvol15": rvol15,
+                                        "sig_time": row["time_str"], "stock_5d_down": stock_5d_down,
+                                    })
+                            break
 
             if v5_t > 0:
                 v5_hist.append(v5_t)
             if v15_t > 0:
                 v15_hist.append(v15_t)
-            if v30_t > 0:
-                v30_hist.append(v30_t)
+            if v45_t > 0:
+                v45_hist.append(v45_t)
             if len(day_df):
-                hi_d, lo_d = float(day_df["high"].max()), float(day_df["low"].min())
-                daily_hist.append({"h": hi_d, "l": lo_d, "c": float(day_df["close"].iloc[-1]), "rng": hi_d - lo_d})
+                hi_d, lo_d, cl_d = float(day_df["high"].max()), float(day_df["low"].min()), float(day_df["close"].iloc[-1])
+                pc_prev = daily_hist[-1]["c"] if daily_hist else cl_d
+                tr_d = max(hi_d - lo_d, abs(hi_d - pc_prev), abs(lo_d - pc_prev))
+                daily_hist.append({"h": hi_d, "l": lo_d, "c": cl_d, "tr": tr_d})
 
-    return sig_orb5, sig_cs930, sig_cs945, sig_gapfade, sig_nr_pdl, sig_midvwap, day_lookup
+    breadth_ctx = {}
+    for d, snaps in snap_by_date.items():
+        sdf = pd.DataFrame(snaps)
+        b_red_920 = 100.0 * sdf["red_920"].mean()
+        b_blw_pc_920 = 100.0 * sdf["blw_pc_920"].mean()
+        b_blw_vw_930 = 100.0 * sdf["blw_vw_930"].mean()
+        b_blw_vw_1000 = 100.0 * sdf["blw_vw_1000"].mean()
+
+        sec_red_920 = (sdf.groupby("sec")["red_920"].mean() * 100.0).to_dict()
+        sec_cnt_red_920 = sdf.groupby("sec")["red_920"].sum().to_dict()
+        sec_blw_vw_930 = (sdf.groupby("sec")["blw_vw_930"].mean() * 100.0).to_dict()
+        sec_blw_vw_1000 = (sdf.groupby("sec")["blw_vw_1000"].mean() * 100.0).to_dict()
+
+        breadth_ctx[d] = {
+            "b_red_920": b_red_920, "b_blw_pc_920": b_blw_pc_920,
+            "b_blw_vw_930": b_blw_vw_930, "b_blw_vw_1000": b_blw_vw_1000,
+        }
+
+        for item in orb5_by_date.get(d, []):
+            sc = item["sec"]
+            item["b_red_920"] = b_red_920
+            item["b_blw_pc_920"] = b_blw_pc_920
+            item["sec_red_920"] = sec_red_920.get(sc, 50.0)
+            item["sec_peers_red"] = int(sec_cnt_red_920.get(sc, 1)) - 1
+
+        for item in twap_by_date.get(d, []):
+            sc = item["sec"]
+            item["b_blw_vw_1000"] = b_blw_vw_1000
+            item["sec_blw_vw_1000"] = sec_blw_vw_1000.get(sc, 50.0)
+
+        for item in cap_by_date.get(d, []):
+            sc = item["sec"]
+            item["b_blw_vw_930"] = b_blw_vw_930
+            item["sec_blw_vw_930"] = sec_blw_vw_930.get(sc, 50.0)
+
+    return orb5_by_date, twap_by_date, cap_by_date, breadth_ctx, day_lookup
 
 
-# ===================== PORTFOLIO RUNNERS =====================
-def run_pending_short(sig_map, day_lookup, nf_ctx, slip_pct,
-                      nf_filter=None, item_filter=None, rank_key="rank",
-                      max_trades=3, vwap_after="11:00", risk_fn=None, delay_bars=0,
-                      use_prevc_tgt=False):
+# ===================== SIMULATORS =====================
+def sim_orb5_one(day_df, trig_px, sl_px, qty, slip_pct, vwap_after="11:00", eod_time="15:10"):
+    fill_idx = raw_fill = None
+    for j in range(1, len(day_df) - 1):
+        row = day_df.iloc[j]
+        if row["time_str"] >= "10:30":
+            return None
+        o, l = float(row["open"]), float(row["low"])
+        if o <= trig_px:
+            fill_idx, raw_fill = j, o
+            break
+        if l <= trig_px:
+            fill_idx, raw_fill = j, trig_px
+            break
+    if fill_idx is None or raw_fill >= sl_px:
+        return None
+    return sim_bar_trade(day_df, fill_idx, raw_fill, sl_px, qty, "SHORT", slip_pct, vwap_after, eod_time)
+
+
+def sim_bar_trade(day_df, fill_idx, raw_fill, sl_px, qty, side, slip_pct, vwap_after="11:00", eod_time="15:10"):
+    if fill_idx is None or fill_idx >= len(day_df) - 1:
+        return None
+    if side == "SHORT" and raw_fill >= sl_px:
+        return None
+    if side == "LONG" and raw_fill <= sl_px:
+        return None
+
+    entry_px = raw_fill * (1.0 - slip_pct) if side == "SHORT" else raw_fill * (1.0 + slip_pct)
+    exit_px = None
+    reason = "EOD"
+    vwap_cnt = 0
+
+    for j in range(fill_idx, len(day_df)):
+        row = day_df.iloc[j]
+        t_str = row["time_str"]
+        hi, lo, cl = float(row["high"]), float(row["low"]), float(row["close"])
+        vw = float(row["vwap"]) if not pd.isna(row["vwap"]) else cl
+
+        if side == "SHORT":
+            if hi >= sl_px:
+                exit_px, reason = sl_px * (1.0 + slip_pct), "SL"
+                break
+            if t_str >= eod_time:
+                exit_px, reason = cl * (1.0 + slip_pct), "EOD"
+                break
+            if vwap_after and j > fill_idx and t_str >= vwap_after:
+                if cl > vw:
+                    vwap_cnt += 1
+                    if vwap_cnt >= 2:
+                        exit_px, reason = cl * (1.0 + slip_pct), "VWAP"
+                        break
+                else:
+                    vwap_cnt = 0
+        else:
+            if lo <= sl_px:
+                exit_px, reason = sl_px * (1.0 - slip_pct), "SL"
+                break
+            if t_str >= eod_time:
+                exit_px, reason = cl * (1.0 - slip_pct), "EOD"
+                break
+            if vwap_after and j > fill_idx and t_str >= vwap_after:
+                if cl < vw:
+                    vwap_cnt += 1
+                    if vwap_cnt >= 2:
+                        exit_px, reason = cl * (1.0 - slip_pct), "VWAP"
+                        break
+                else:
+                    vwap_cnt = 0
+
+    if exit_px is None:
+        cl = float(day_df["close"].iloc[-1])
+        exit_px = cl * (1.0 + slip_pct) if side == "SHORT" else cl * (1.0 - slip_pct)
+
+    if side == "SHORT":
+        gross = (entry_px - exit_px) * qty
+        chg = fyers_intraday_charges(qty, exit_px, entry_px)
+        ret_pct = (entry_px - exit_px) / entry_px * 100.0 - (chg / (entry_px * qty) * 100.0)
+    else:
+        gross = (exit_px - entry_px) * qty
+        chg = fyers_intraday_charges(qty, entry_px, exit_px)
+        ret_pct = (exit_px - entry_px) / entry_px * 100.0 - (chg / (entry_px * qty) * 100.0)
+
+    return {"net": gross - chg, "charges": chg, "reason": reason, "ret_pct": ret_pct}
+
+
+# ===================== BUCKET X-RAY HELPER =====================
+def bucket_table(df: pd.DataFrame, col: str, bins: list, labels: list, title: str) -> list:
+    out = [f"--- {title} ---"]
+    if df.empty:
+        out.append("  (no data)")
+        return out
+    tmp = df.copy()
+    tmp["_b"] = pd.cut(tmp[col], bins=bins, labels=labels, include_lowest=True)
+    for lbl in labels:
+        sub = tmp[tmp["_b"] == lbl]
+        n = len(sub)
+        if n == 0:
+            out.append(f"  {str(lbl):22s} | N:  0")
+            continue
+        wr = 100.0 * (sub["net"] > 0).sum() / n
+        pos = float(sub.loc[sub["net"] > 0, "net"].sum())
+        neg = abs(float(sub.loc[sub["net"] <= 0, "net"].sum()))
+        pf = pos / neg if neg > 0 else 9.99
+        net = float(sub["net"].sum())
+        avg_r = float(sub["net"].mean())
+        sl_r = 100.0 * (sub["reason"] == "SL").sum() / n
+        out.append(
+            f"  {str(lbl):22s} | N:{n:3d} | WR:{wr:4.1f}% | SL%:{sl_r:4.1f}% | "
+            f"PF:{pf:4.2f} | AvgRs:{avg_r:+6.0f} | SumRs:{net:+7.0f}"
+        )
+    return out
+
+
+def run_h1_portfolio(sig_map, day_lookup, nf_ctx, breadth_ctx, h1_dates, slip_pct,
+                     mode="ORB5", day_filter=None, item_filter=None, rank_key="rvol5",
+                     eod_time="15:10", vwap_after="11:00", max_trades=3):
     trades = []
-    for d in sorted(nf_ctx.keys()):
-        nf = nf_ctx[d]
-        if nf_filter and not nf_filter(nf):
+    for d in h1_dates:
+        nf = nf_ctx.get(d)
+        br = breadth_ctx.get(d)
+        if not nf or not br:
+            continue
+        if day_filter and not day_filter(nf, br):
             continue
         raw = sig_map.get(d, [])
         if item_filter:
-            raw = [x for x in raw if item_filter(x, nf)]
+            raw = [x for x in raw if item_filter(x, nf, br)]
         if not raw:
             continue
         cands = sorted(raw, key=lambda x: -x[rank_key])
@@ -529,77 +605,27 @@ def run_pending_short(sig_map, day_lookup, nf_ctx, slip_pct,
         for item in cands:
             if taken >= max_trades:
                 break
-            r_rs = risk_fn(item, nf) if risk_fn else RISK_RS
-            qty = calc_qty(item["trig"], item["sl"], r_rs, max(0.0, CAPITAL - used_m))
+            side = "LONG" if mode == "CAP_LONG" else "SHORT"
+            en_ref = item["trig"] if mode == "ORB5" else item["raw_fill"]
+            qty = calc_qty(en_ref, item["sl"], side, RISK_RS, max(0.0, CAPITAL - used_m))
             if qty < 1:
                 continue
-            used_m += (item["trig"] * qty) / MIS_LEV
+            used_m += (en_ref * qty) / MIS_LEV
             taken += 1
-
             day_df = day_lookup[(item["sym"], d)]
-            fill_idx = raw_fill = None
-            for j in range(item["start_idx"] + delay_bars, len(day_df) - 1):
-                row = day_df.iloc[j]
-                if row["time_str"] >= item["cutoff"]:
-                    break
-                o, l = float(row["open"]), float(row["low"])
-                if o <= item["trig"]:
-                    fill_idx, raw_fill = j, o
-                    break
-                if l <= item["trig"]:
-                    fill_idx, raw_fill = j, item["trig"]
-                    break
-            if fill_idx is None:
-                continue
-            tgt_px = item.get("prev_c") if (use_prevc_tgt and item.get("prev_c", 0) < raw_fill) else None
-            r = sim_short_exit(day_df, fill_idx, raw_fill, item["sl"], qty, slip_pct, vwap_after, "15:10", tgt_px)
+            if mode == "ORB5":
+                r = sim_orb5_one(day_df, item["trig"], item["sl"], qty, slip_pct, vwap_after, eod_time)
+            else:
+                r = sim_bar_trade(day_df, item["fill_idx"], item["raw_fill"], item["sl"], qty, side, slip_pct, vwap_after, eod_time)
             if r:
                 r.update({"date": d, "sym": item["sym"]})
                 trades.append(r)
     return pd.DataFrame(trades)
 
 
-def run_bar_short(sig_map, day_lookup, nf_ctx, slip_pct,
-                  nf_filter=None, item_filter=None, max_trades=3,
-                  vwap_after="11:30", delay_bars=0):
-    trades = []
-    for d in sorted(nf_ctx.keys()):
-        nf = nf_ctx[d]
-        if nf_filter and not nf_filter(nf):
-            continue
-        raw = sig_map.get(d, [])
-        if item_filter:
-            raw = [x for x in raw if item_filter(x, nf)]
-        if not raw:
-            continue
-        cands = sorted(raw, key=lambda x: (x["sig_time"], -x["rank"]))
-        used_m, taken = 0.0, 0
-        for item in cands:
-            if taken >= max_trades:
-                break
-            day_df = day_lookup[(item["sym"], d)]
-            f_idx = item["fill_idx"] + delay_bars
-            if f_idx >= len(day_df) - 1:
-                continue
-            raw_fill = float(day_df.iloc[f_idx]["open"])
-            if raw_fill >= item["sl"]:
-                continue
-            qty = calc_qty(raw_fill, item["sl"], RISK_RS, max(0.0, CAPITAL - used_m))
-            if qty < 1:
-                continue
-            used_m += (raw_fill * qty) / MIS_LEV
-            taken += 1
-            r = sim_short_exit(day_df, f_idx, raw_fill, item["sl"], qty, slip_pct, vwap_after, "15:10")
-            if r:
-                r.update({"date": d, "sym": item["sym"]})
-                trades.append(r)
-    return pd.DataFrame(trades)
-
-
-# ===================== STATS & COMPARISON =====================
-def calc_stats(df: pd.DataFrame, mid_date: str) -> dict:
+def fmt_h1_port(label: str, df: pd.DataFrame) -> str:
     if df.empty:
-        return {"n": 0, "net": -999999.0, "pf": 0.0, "rodd": -99.0, "pass": False}
+        return f"{label:26s} | NO TRADES"
     df = df.sort_values("date").reset_index(drop=True)
     n = len(df)
     wr = 100.0 * (df["net"] > 0).sum() / n
@@ -607,7 +633,6 @@ def calc_stats(df: pd.DataFrame, mid_date: str) -> dict:
     neg = abs(float(df.loc[df["net"] <= 0, "net"].sum()))
     pf = pos / neg if neg > 0 else 9.99
     net = float(df["net"].sum())
-
     eq = df["net"].cumsum()
     dd = float((eq - eq.cummax()).min())
     rodd = net / abs(dd) if dd < 0 else (99.0 if net > 0 else 0.0)
@@ -618,33 +643,13 @@ def calc_stats(df: pd.DataFrame, mid_date: str) -> dict:
             max_ls = max(max_ls, cur_ls)
         else:
             cur_ls = 0
-
-    h1 = float(df.loc[df["date"] < mid_date, "net"].sum())
-    h2 = float(df.loc[df["date"] >= mid_date, "net"].sum())
-    q4 = float(df.loc[df["date"] >= "2026-10-01", "net"].sum())
-    df_no3 = df.sort_values("net", ascending=False).iloc[3:] if n > 10 else df
-    no3 = float(df_no3["net"].sum())
+    df_no2 = df.sort_values("net", ascending=False).iloc[2:] if n > 8 else df
+    no2 = float(df_no2["net"].sum())
     ym = df.groupby(df["date"].str.slice(0, 7))["net"].sum()
     gm = f"{int((ym > 0).sum())}/{len(ym)}"
-    ok = (n >= 40 and pf >= 1.50 and h1 > 0 and h2 > 0 and no3 > 0)
-    return {
-        "n": n, "wr": wr, "pf": pf, "net": net, "h1": h1, "h2": h2,
-        "q4": q4, "no3": no3, "gm": gm, "dd": dd, "rodd": rodd, "ls": max_ls,
-        "pass": ok, "ym": ym,
-    }
-
-
-def fmt_row(label: str, s: dict, champ_net=None, champ_pf=None) -> str:
-    if s["n"] == 0:
-        return f"{label:24s} | NO TRADES"
-    if champ_net is not None and s["pass"] and s["net"] > champ_net and s["pf"] >= champ_pf:
-        tag = "BEAT!"
-    else:
-        tag = "PASS" if s["pass"] else "FAIL"
     return (
-        f"{label:24s} | N:{s['n']:3d} | WR:{s['wr']:4.1f}% | PF:{s['pf']:4.2f} | Net:{s['net']:+7.0f} | "
-        f"H1:{s['h1']:+6.0f} H2:{s['h2']:+6.0f} | Oct-D:{s['q4']:+6.0f} | No3:{s['no3']:+6.0f} | "
-        f"GM:{s['gm']:5s} | DD:{s['dd']:6.0f} | RoDD:{s['rodd']:4.1f} | LS:{s['ls']:2d} | {tag}"
+        f"{label:26s} | N:{n:3d} | WR:{wr:4.1f}% | PF:{pf:4.2f} | Net:{net:+7.0f} | "
+        f"NoTop2:{no2:+6.0f} | GM:{gm:4s} | DD:{dd:6.0f} | RoDD:{rodd:4.1f} | LS:{max_ls:2d}"
     )
 
 
@@ -666,7 +671,9 @@ def main():
     nf_df = fetch_symbol_5m(fyers, NIFTY_SYMBOL, LOOKBACK_DAYS)
     nf_ctx = build_nifty_ctx(nf_df)
     all_dates = sorted(nf_ctx.keys())
-    mid_date = all_dates[len(all_dates) // 2] if all_dates else "2026-07-06"
+    split_idx = len(all_dates) // 2
+    h1_dates = all_dates[:split_idx]
+    h2_dates = all_dates[split_idx:]
 
     symbol_dfs = {}
     for idx, sym in enumerate(UNIVERSE_60, 1):
@@ -675,74 +682,175 @@ def main():
             symbol_dfs[sym] = df
             print(f"[{idx:02d}/{len(UNIVERSE_60)}] {sym}: {len(df)} bars")
 
-    sig_orb5, sig_cs930, sig_cs945, sig_gapfade, sig_nr_pdl, sig_midvwap, day_lookup = precompute_challengers(symbol_dfs, nf_ctx)
+    orb5_d, twap_d, cap_d, breadth_ctx, day_lookup = build_universe_features(symbol_dfs, nf_ctx)
 
-    def build_runs(slip, delay=0):
-        return [
-            ("00_CHAMP_ORB5_A8",       run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_920"] < 0.20, None, "rvol5", 3, "11:00", None, delay)),
-            ("C1A_RW930_ALL_DAYS",     run_pending_short(sig_cs930,   day_lookup, nf_ctx, slip, lambda n: n["chg_930"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C1B_RW930_NF5DDN",       run_pending_short(sig_cs930,   day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_930"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C1C_RW930_STK5DDN",      run_pending_short(sig_cs930,   day_lookup, nf_ctx, slip, lambda n: n["chg_930"] < 0.20, lambda x, n: x["stock_5d_down"], "rank", 3, "11:00", None, delay)),
-            ("C1D_RW945_ALL_DAYS",     run_pending_short(sig_cs945,   day_lookup, nf_ctx, slip, lambda n: n["chg_945"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C1E_RW945_NF5DDN",       run_pending_short(sig_cs945,   day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_945"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C2A_GAPFADE_ALL_VW11A",  run_pending_short(sig_gapfade, day_lookup, nf_ctx, slip, None, None, "rank", 3, "11:00", None, delay)),
-            ("C2B_GAPFADE_NFUP_ONLY",  run_pending_short(sig_gapfade, day_lookup, nf_ctx, slip, lambda n: n["nf_5d_up"], None, "rank", 3, "11:00", None, delay)),
-            ("C2C_GAPFADE_TGT_PREVC",  run_pending_short(sig_gapfade, day_lookup, nf_ctx, slip, None, None, "rank", 3, "11:00", None, delay, use_prevc_tgt=True)),
-            ("C3A_NR_PDL_ALL_DAYS",    run_pending_short(sig_nr_pdl,  day_lookup, nf_ctx, slip, lambda n: n["chg_930"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C3B_NR_PDL_NF5DDN",      run_pending_short(sig_nr_pdl,  day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_930"] < 0.20, None, "rank", 3, "11:00", None, delay)),
-            ("C3C_5DL_BREAK_ALL",      run_pending_short(sig_nr_pdl,  day_lookup, nf_ctx, slip, lambda n: n["chg_930"] < 0.20, lambda x, n: x["is_5dl"], "rank", 3, "11:00", None, delay)),
-            ("C4A_MIDVWAP_ALL_DAYS",   run_bar_short(sig_midvwap,     day_lookup, nf_ctx, slip, lambda n: n["chg_945"] < 0.20, None, 3, "11:30", delay)),
-            ("C4B_MIDVWAP_NF5DDN",     run_bar_short(sig_midvwap,     day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_945"] < 0.20, None, 3, "11:30", delay)),
-            ("C4C_MIDVWAP_STK5DDN",    run_bar_short(sig_midvwap,     day_lookup, nf_ctx, slip, lambda n: n["chg_945"] < 0.20, lambda x, n: x["stock_5d_down"], 3, "11:30", delay)),
-            ("C5A_ORB5_A8_RWRANK",     run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_920"] < 0.20, None, "rw920", 3, "11:00", None, delay)),
-            ("C5B_ORB5_A4+A8_BOTH",    run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_920"] < 0.20, lambda x, n: x["stock_5d_down"], "rvol5", 3, "11:00", None, delay)),
-            ("C5C_ORB5_A8_TIERED_SZ",  run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["nf_5d_down"] and n["chg_920"] < 0.20, None, "rvol5", 3, "11:00", lambda x, n: 750.0 if x["stock_5d_down"] else 350.0, delay)),
-            ("C5D_ORB5_A4_OR_A8_SZ",   run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["chg_920"] < 0.20, lambda x, n: n["nf_5d_down"] or x["stock_5d_down"], "rvol5", 3, "11:00", lambda x, n: 700.0 if (n["nf_5d_down"] and x["stock_5d_down"]) else 400.0, delay)),
-            ("C5E_ORB5_NF3DDN",        run_pending_short(sig_orb5,    day_lookup, nf_ctx, slip, lambda n: n["nf_3d_down"] and n["chg_920"] < 0.20, None, "rvol5", 3, "11:00", None, delay)),
-        ]
+    SLIP = 0.0005
+
+    orb5_rows = []
+    for d in h1_dates:
+        nf = nf_ctx[d]
+        for item in orb5_d.get(d, []):
+            qty = calc_qty(item["trig"], item["sl"], "SHORT", RISK_RS, CAPITAL)
+            if qty < 1:
+                continue
+            r = sim_orb5_one(day_lookup[(item["sym"], d)], item["trig"], item["sl"], qty, SLIP, "11:00", "15:10")
+            if r:
+                rec = dict(item)
+                rec.update(r)
+                rec["date"] = d
+                rec["nf_chg920"] = nf["chg_920"]
+                rec["nf_5d_down"] = int(nf["nf_5d_down"])
+                orb5_rows.append(rec)
+    df_orb = pd.DataFrame(orb5_rows)
+
+    twap_rows = []
+    for d in h1_dates:
+        nf = nf_ctx[d]
+        for item in twap_d.get(d, []):
+            qty = calc_qty(item["raw_fill"], item["sl"], "SHORT", RISK_RS, CAPITAL)
+            if qty < 1:
+                continue
+            r = sim_bar_trade(day_lookup[(item["sym"], d)], item["fill_idx"], item["raw_fill"], item["sl"], qty, "SHORT", SLIP, "11:30", "15:10")
+            if r:
+                rec = dict(item)
+                rec.update(r)
+                rec["date"] = d
+                rec["nf_5d_down"] = int(nf["nf_5d_down"])
+                twap_rows.append(rec)
+    df_twap = pd.DataFrame(twap_rows)
+
+    cap_rows = []
+    for d in h1_dates:
+        nf = nf_ctx[d]
+        for item in cap_d.get(d, []):
+            qty = calc_qty(item["raw_fill"], item["sl"], "LONG", RISK_RS, CAPITAL)
+            if qty < 1:
+                continue
+            r = sim_bar_trade(day_lookup[(item["sym"], d)], item["fill_idx"], item["raw_fill"], item["sl"], qty, "LONG", SLIP, "11:30", "15:10")
+            if r:
+                rec = dict(item)
+                rec.update(r)
+                rec["date"] = d
+                rec["nf_5d_up"] = int(not nf["nf_5d_down"])
+                cap_rows.append(rec)
+    df_cap = pd.DataFrame(cap_rows)
 
     lines = [
-        f"V12 BEAT-ORB5 CHALLENGER LAB — 5 NEW INSTITUTIONAL ARCHETYPES ({len(symbol_dfs)}/60 Stocks | Split: {mid_date})",
-        "Target to BEAT: 00_CHAMP_ORB5_A8 | Gate: N>=40, PF>=1.50, H1>0, H2>0, NoTop3>0 | RoDD = Net / |MaxDD|",
-        "=" * 144,
+        f"PHASE-1 QUANT X-RAY — H1 DISCOVERY ONLY ({len(symbol_dfs)}/60 Stocks | H1: {h1_dates[0]}..{h1_dates[-1]} [{len(h1_dates)}d])",
+        f"BLIND LOCKBOX H2 ({h2_dates[0]}..{h2_dates[-1]} [{len(h2_dates)}d]) IS 100% UNTOUCHED FOR PHASE-2 BLIND VALIDATION!",
+        f"All X-Ray metrics are NET after Fyers charges + 0.05%/leg slippage (Rs 500 risk).",
+        "=" * 124,
     ]
 
-    saved_05 = {}
-    for slip, stag in [(0.0005, "0.05% Heavy/Realistic"), (0.0010, "0.10% Brutal")]:
-        lines.append(f"--- SLIPPAGE: {stag} per leg ---")
-        runs = build_runs(slip, delay=0)
-        champ_s = calc_stats(runs[0][1], mid_date)
-        lines.append(fmt_row(runs[0][0], champ_s))
-        if slip == 0.0005:
-            saved_05[runs[0][0]] = (runs[0][1], champ_s)
-        for nm, df_r in runs[1:]:
-            st = calc_stats(df_r, mid_date)
-            lines.append(fmt_row(nm, st, champ_s["net"], champ_s["pf"]))
-            if slip == 0.0005:
-                saved_05[nm] = (df_r, st)
+    lines.append("X-RAY 1: ORB5_PRO WINNER vs FULL-SL LOSER ANATOMY (All H1 Unfiltered Triggers)")
+    if not df_orb.empty:
+        win = df_orb[df_orb["net"] > 0]
+        sl_l = df_orb[df_orb["reason"] == "SL"]
+        vw_l = df_orb[(df_orb["net"] <= 0) & (df_orb["reason"] != "SL")]
+        lines.append(f"  Counts -> Total:{len(df_orb)} | Winners:{len(win)} | Full-SL Losers:{len(sl_l)} | Small VWAP/EOD Losers:{len(vw_l)}")
+        feats = [
+            ("b_red_920", "60-Stk Breadth %Red 9:20"),
+            ("b_blw_pc_920", "60-Stk %Below PrevClose"),
+            ("sec_red_920", "Sector Peers %Red 9:20"),
+            ("sec_peers_red", "Same-Sector Red Peers #"),
+            ("drop_pc_atr", "Drop from PrevC / ATR14"),
+            ("bar0_atr", "09:15 Bar Range / ATR14"),
+            ("sl_pct", "Stop-Loss Size %"),
+            ("rvol5", "5m RVOL"),
+            ("gap_pct", "Opening Gap %"),
+            ("prev_rng_atr", "PrevDay Range / ATR14"),
+            ("nf_5d_down", "Nifty 5D-Down Rate"),
+            ("stock_5d_down", "Stock 5D-Down Rate"),
+        ]
+        for col, name in feats:
+            lines.append(
+                f"  {name:26s} | WinAvg:{win[col].mean():6.2f} | Full-SL Avg:{sl_l[col].mean():6.2f} | Diff:{win[col].mean()-sl_l[col].mean():+6.2f}"
+            )
 
-    lines.append("=" * 144)
-    lines.append("+5 MIN LATE ENTRY TORTURE TEST @ 0.05%/leg (Champion vs Top-4 Challengers)")
-    late_map = dict(build_runs(0.0005, delay=1))
-    top4 = sorted(
-        [k for k in saved_05.keys() if k != "00_CHAMP_ORB5_A8"],
-        key=lambda k: ((100000.0 if saved_05[k][1]["pass"] else 0.0) + saved_05[k][1]["net"]),
-        reverse=True,
-    )[:4]
-    lines.append(fmt_row("00_CHAMP_ORB5_A8_+5mLt", calc_stats(late_map["00_CHAMP_ORB5_A8"], mid_date)))
-    for nm in top4:
-        lines.append(fmt_row(f"{nm[:17]}_+5mLt", calc_stats(late_map[nm], mid_date)))
+    lines.append("=" * 124)
+    lines.append("X-RAY 2: DAILY ATR(14) EXHAUSTION CURVE (H1 Discovery)")
+    lines.extend(bucket_table(
+        df_orb, "drop_pc_atr", [-99, 0.25, 0.50, 0.80, 1.15, 99],
+        ["<0.25 ATR (Fresh)", "0.25-0.50 ATR", "0.50-0.80 ATR", "0.80-1.15 ATR", ">1.15 ATR (Exhaust)"],
+        "ORB5 SHORT by Drop-from-PrevClose / ATR(14)",
+    ))
+    lines.extend(bucket_table(
+        df_orb, "bar0_atr", [0, 0.35, 0.55, 0.80, 1.10, 99],
+        ["<0.35 ATR (Tight)", "0.35-0.55 ATR", "0.55-0.80 ATR", "0.80-1.10 ATR", ">1.10 ATR (Climax)"],
+        "ORB5 SHORT by 09:15 Candle Range / ATR(14)",
+    ))
+    lines.extend(bucket_table(
+        df_cap, "drop_atr", [0.80, 1.10, 1.40, 1.80, 99],
+        ["0.80-1.10 ATR Drop", "1.10-1.40 ATR Drop", "1.40-1.80 ATR Drop", ">1.80 ATR Panic"],
+        "CAPITULATION MEAN-REVERSION LONG (All H1 Days) by Drop / ATR(14)",
+    ))
+    if not df_cap.empty:
+        cap_bull = df_cap[df_cap["b_blw_vw_930"] <= 55.0]
+        lines.extend(bucket_table(
+            cap_bull, "drop_atr", [0.80, 1.10, 1.40, 1.80, 99],
+            ["0.80-1.10 ATR (Bull)", "1.10-1.40 ATR (Bull)", "1.40-1.80 ATR (Bull)", ">1.80 ATR (Bull)"],
+            "CAPITULATION LONG ONLY when 60-Stk Breadth Healthy (<=55% below VWAP)",
+        ))
 
-    lines.append("=" * 144)
-    t1, t2 = top4[0], top4[1]
-    lines.append(f"MONTHLY NET P&L @ 0.05%/leg: CHAMP_A8 vs {t1} vs {t2}")
-    y0 = saved_05["00_CHAMP_ORB5_A8"][1].get("ym", pd.Series(dtype=float))
-    y1 = saved_05[t1][1].get("ym", pd.Series(dtype=float))
-    y2 = saved_05[t2][1].get("ym", pd.Series(dtype=float))
-    for ym in sorted(set(y0.index) | set(y1.index) | set(y2.index)):
-        lines.append(
-            f"{ym} | CHAMP_A8:{y0.get(ym,0.0):+7.0f} | TOP1:{y1.get(ym,0.0):+7.0f} | TOP2:{y2.get(ym,0.0):+7.0f}"
+    lines.append("=" * 124)
+    lines.append("X-RAY 3: 60-STOCK INTERNAL BREADTH & SECTOR CONTAGION (H1 Discovery)")
+    lines.extend(bucket_table(
+        df_orb, "b_red_920", [0, 40, 55, 70, 82, 100],
+        ["<40% Red (Bull)", "40-55% Red (Mixed)", "55-70% Red (Weak)", "70-82% Red (Heavy)", ">82% Red (Crash)"],
+        "ORB5 SHORT by 60-Stock Internal Breadth (% Red at 09:20)",
+    ))
+    lines.extend(bucket_table(
+        df_orb, "sec_red_920", [0, 40, 60, 80, 100],
+        ["<=40% Sector Red", "40-60% Sector Red", "60-80% Sector Red", ">80% Sector Dump"],
+        "ORB5 SHORT by Same-Sector Contagion (% of Sector Red at 09:20)",
+    ))
+
+    lines.append("=" * 124)
+    lines.append("X-RAY 4: 10:00 AM INSTITUTIONAL TWAP PINNING SHORT (Post-Open Noise, H1 Discovery)")
+    lines.extend(bucket_table(
+        df_twap, "pin_ratio", [0, 0.55, 0.78, 0.99, 1.01],
+        ["<=55% Bars <VWAP", "56-78% Bars <VWAP", "79-99% Bars <VWAP", "100% Pinned <VWAP"],
+        "10:00 AM TWAP SHORT by VWAP Pinning Ratio (09:15-09:55)",
+    ))
+    lines.extend(bucket_table(
+        df_twap, "dvd", [0, 0.50, 0.65, 0.80, 1.01],
+        ["<50% Red Volume", "50-65% Red Volume", "65-80% Red Volume", ">80% Red Volume"],
+        "10:00 AM TWAP SHORT by Down-Volume Dominance (Red Vol / Total Vol)",
+    ))
+    lines.extend(bucket_table(
+        df_twap, "b_blw_vw_1000", [0, 45, 60, 75, 100],
+        ["<=45% Stks <VWAP", "45-60% Stks <VWAP", "60-75% Stks <VWAP", ">75% Stks <VWAP"],
+        "10:00 AM TWAP SHORT by 60-Stock Breadth (% Below VWAP at 10:00)",
+    ))
+
+    lines.append("=" * 124)
+    lines.append("X-RAY 5: AFTERNOON EXIT CLOCK ON ORB5_PRO (A8 + VWAP_11A Active, H1 Discovery @ 0.05%)")
+    for eod_t in ["13:30", "14:00", "14:30", "14:45", "15:00", "15:10"]:
+        df_c = run_h1_portfolio(
+            orb5_d, day_lookup, nf_ctx, breadth_ctx, h1_dates, SLIP,
+            mode="ORB5", day_filter=lambda n, b: n["nf_5d_down"] and n["chg_920"] < 0.20,
+            eod_time=eod_t, vwap_after="11:00",
         )
+        lines.append(fmt_h1_port(f"A8_EXIT_{eod_t}", df_c))
+
+    lines.append("=" * 124)
+    lines.append("X-RAY 6: H1 PORTFOLIO PREVIEW vs BENCHMARK A8 (H2 STILL 100% LOCKED!)")
+    H1_TESTS = [
+        ("00_BENCH_A8_NF5DDN",      orb5_d, "ORB5",     lambda n, b: n["nf_5d_down"] and n["chg_920"] < 0.20, None, "rvol5", "11:00"),
+        ("01_ORB5_BREADTH_65",      orb5_d, "ORB5",     lambda n, b: b["b_red_920"] >= 65.0 and n["chg_920"] < 0.20, None, "rvol5", "11:00"),
+        ("02_ORB5_BREADTH_70",      orb5_d, "ORB5",     lambda n, b: b["b_red_920"] >= 70.0 and n["chg_920"] < 0.20, None, "rvol5", "11:00"),
+        ("03_ORB5_SECTOR_60",       orb5_d, "ORB5",     lambda n, b: n["chg_920"] < 0.20, lambda x, n, b: x["sec_red_920"] >= 60.0 and x["sec_peers_red"] >= 2, "rvol5", "11:00"),
+        ("04_ORB5_ATR_FRESH_070",   orb5_d, "ORB5",     lambda n, b: n["chg_920"] < 0.20, lambda x, n, b: x["drop_pc_atr"] <= 0.70 and x["bar0_atr"] <= 0.80, "rvol5", "11:00"),
+        ("05_ORB5_A8+SEC60+ATR",    orb5_d, "ORB5",     lambda n, b: n["nf_5d_down"] and n["chg_920"] < 0.20, lambda x, n, b: x["sec_red_920"] >= 50.0 and x["drop_pc_atr"] <= 0.85, "rvol5", "11:00"),
+        ("06_TWAP1000_PIN+DVD",     twap_d, "TWAP",     lambda n, b: b["b_blw_vw_1000"] >= 65.0, lambda x, n, b: x["pin_ratio"] >= 0.78 and x["dvd"] >= 0.65, "rw_1000", "11:30"),
+        ("07_TWAP1000_NF5DDN",      twap_d, "TWAP",     lambda n, b: n["nf_5d_down"] and b["b_blw_vw_1000"] >= 60.0, lambda x, n, b: x["pin_ratio"] >= 0.78 and x["dvd"] >= 0.60, "rw_1000", "11:30"),
+        ("08_CAPITULATION_LONG",    cap_d,  "CAP_LONG", lambda n, b: b["b_blw_vw_930"] <= 55.0, lambda x, n, b: x["drop_atr"] >= 1.25, "drop_atr", "11:30"),
+    ]
+    for sl_v, sl_lbl in [(0.0005, "0.05% Heavy"), (0.0010, "0.10% Brutal")]:
+        lines.append(f"--- H1 Portfolio @ {sl_lbl} per leg ---")
+        for lbl, mp, md, dfn, ifn, rk, vwa in H1_TESTS:
+            df_p = run_h1_portfolio(mp, day_lookup, nf_ctx, breadth_ctx, h1_dates, sl_v, md, dfn, ifn, rk, "15:10", vwa)
+            lines.append(fmt_h1_port(lbl, df_p))
 
     report = "\n".join(lines)
     print("\n" + report)
