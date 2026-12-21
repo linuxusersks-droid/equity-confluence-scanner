@@ -2,23 +2,20 @@
 """
 S1_C1_WHIPSAW_ER20 — Zero-Bottleneck FYERS v3 Standard Plan Live/Paper Scanner
 ==============================================================================
-Strategy Lock : S1_C1_WHIPSAW_ER20 (121+ NSE Cash Stocks | Bear-Only Morning Short)
+Strategy Lock : S1_C1_WHIPSAW_ER20 (123 NSE Cash Stocks | Bear-Only Morning Short)
 Sizing Lock   : 08_2.0x_COMP_THROT10 (Base Rs 1,400 / Rs 800 | Dynamic Compounding | -10% DD -> 0.60x)
 API Guard     : Built for FYERS Free Standard Plan (50 req/min Data API | 50 symbols/Quotes batch)
+Triggers      : Ready for cron-job.org webhooks (workflow_dispatch / repository_dispatch) & GitHub schedule
 Safety        : DRY_RUN=1 by default (Paper-Trade + Telegram Alerts). Live order placement requires
                 BOTH DRY_RUN=0 AND ENABLE_LIVE_ORDERS=YES_I_AM_SURE.
 
-Flow:
-  Stage 1 (08:50-09:05 IST) : Nifty 50 t-1 EOD Macro Gate (1 API call).
-                              Exits immediately on BULL / CHOP (ER10 < 0.20) with 0 stock calls!
-                              On BEAR days, loads state/premarket_cache.json (0 calls if fresh) or
-                              runs slow-paced prep (~38 req/min, ~3 min total) safely under 50/min.
-  Stage 2 (09:20:02 IST)    : 1 Nifty 09:15 history call (gap-reversal & chg920 < 0.20% check) +
-                              3 batched Quotes calls (50 syms/call) for full 123-stock Sector
-                              Consensus (>=60% red) + 5-15 exact history calls ONLY on shortlist.
-  Stage 3 (09:20-10:30 IST) : Single batch Quotes call every 10s on max 3 signals:
-                              - 09:20-09:25: SL-Cancel guard (if High/LTP >= SL -> CANCELLED)
-                              - 09:25-10:30: Entry trigger (if LTP <= Trigger -> TRIGGERED alert/order)
+Key Fixes in v2:
+  1. Fixed 09:20-09:25 SL-Cancel false-trigger bug: FYERS Quotes `high_price` is day high (already == hi0 == SL).
+     Now uses `lp >= sl` or `(day_high > hi0 and day_high >= sl)` during 09:20-09:25, PLUS exact 09:20 5-min
+     candle high check at 09:25:03 IST before activating 09:25-10:30 entry window.
+  2. Added duplicate-run guard (`state/last_run.json`) + post-10:30 cutoff so cron-job.org + GitHub schedule
+     never double-fire or waste API calls.
+  3. Added flexible env fallbacks for existing FYERS/Telegram GitHub Secrets.
 """
 
 from __future__ import annotations
@@ -57,17 +54,17 @@ MAX_PER_SECTOR = int(os.getenv("MAX_PER_SECTOR", "2") or "2")
 
 DRY_RUN = os.getenv("DRY_RUN", "1").strip() != "0"
 ENABLE_LIVE_ORDERS = os.getenv("ENABLE_LIVE_ORDERS", "").strip() == "YES_I_AM_SURE"
-MONITOR_UNTIL_1500 = os.getenv("MONITOR_UNTIL_1500", "0").strip() == "1"
 
 STATE_DIR = Path(os.getenv("STATE_DIR", "state"))
 CACHE_FILE = STATE_DIR / "premarket_cache.json"
 EQUITY_FILE = STATE_DIR / "equity_state.json"
 SIGNALS_FILE = STATE_DIR / "today_signals.json"
+LAST_RUN_FILE = STATE_DIR / "last_run.json"
 
 NIFTY_SYMBOL = "NSE:NIFTY50-INDEX"
 
 # FYERS Standard Plan Data API cap: 5/sec, 50/min, 5000/day.
-# We strictly pace at <= 38 req/min (1.58s spacing in bulk prep) and track a rolling 60s window.
+# Strictly paced at <= 38 req/min (1.58s spacing in bulk prep) with rolling 60s window guard.
 DATA_API_MAX_PER_MIN = int(os.getenv("DATA_API_MAX_PER_MIN", "38") or "38")
 QUOTES_BATCH_SIZE = 50
 
@@ -98,7 +95,6 @@ SECTOR_MAP: Dict[str, str] = {
     "LODHA":"REALTY","OBEROIRLTY":"REALTY","PRESTIGE":"REALTY","GODREJPROP":"REALTY",
 }
 
-# Fallback aliases if an NSE symbol was renamed/demerged
 SYMBOL_ALIASES: Dict[str, str] = {
     "TATAMOTORS": "TMPV",
 }
@@ -114,6 +110,14 @@ def now_ist() -> datetime:
 def log(msg: str) -> None:
     ts = now_ist().strftime("%H:%M:%S")
     print(f"[{ts} IST] {msg}", flush=True)
+
+
+def get_env_first(*names: str, default: str = "") -> str:
+    for n in names:
+        val = os.getenv(n, "").strip()
+        if val:
+            return val
+    return default
 
 
 def nse_tick(price: float) -> float:
@@ -143,10 +147,10 @@ def to_fyers_sym(sym: str) -> str:
 
 
 def send_telegram(text: str) -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    token = get_env_first("TELEGRAM_BOT_TOKEN", "TG_BOT_TOKEN", "BOT_TOKEN")
+    chat_id = get_env_first("TELEGRAM_CHAT_ID", "TG_CHAT_ID", "CHAT_ID")
     if not token or not chat_id:
-        log("[TELEGRAM SKIP] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set.")
+        log("[TELEGRAM SKIP] Telegram token/chat_id env vars not set.")
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
@@ -163,24 +167,30 @@ def send_telegram(text: str) -> None:
 
 def load_equity_state() -> Dict[str, float]:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    if EQUITY_FILE.exists():
-        try:
-            data = json.loads(EQUITY_FILE.read_text(encoding="utf-8"))
-            return {
-                "start_capital": float(data.get("start_capital", START_CAPITAL)),
-                "current_capital": float(data.get("current_capital", START_CAPITAL)),
-                "peak_capital": float(data.get("peak_capital", START_CAPITAL)),
-            }
-        except Exception:
-            pass
+    env_cur = os.getenv("CURRENT_CAPITAL", "").strip()
+    env_peak = os.getenv("PEAK_CAPITAL", "").strip()
+
     st = {
         "start_capital": START_CAPITAL,
         "current_capital": START_CAPITAL,
         "peak_capital": START_CAPITAL,
     }
+    if EQUITY_FILE.exists():
+        try:
+            data = json.loads(EQUITY_FILE.read_text(encoding="utf-8"))
+            st["start_capital"] = float(data.get("start_capital", START_CAPITAL))
+            st["current_capital"] = float(data.get("current_capital", START_CAPITAL))
+            st["peak_capital"] = float(data.get("peak_capital", START_CAPITAL))
+        except Exception:
+            pass
+    if env_cur:
+        st["current_capital"] = float(env_cur)
+    if env_peak:
+        st["peak_capital"] = max(float(env_peak), st["current_capital"])
+    else:
+        st["peak_capital"] = max(st["peak_capital"], st["current_capital"])
     EQUITY_FILE.write_text(json.dumps(st, indent=2), encoding="utf-8")
     return st
-
 
 
 def update_equity_state(new_capital: float) -> Dict[str, float]:
@@ -195,12 +205,13 @@ def update_equity_state(new_capital: float) -> Dict[str, float]:
     )
     return st
 
+
 def compute_sizing_scale(eq: Dict[str, float]) -> Tuple[float, bool, float]:
     """Exact 08_2.0x_COMP_THROT10 dynamic sizing multiplier."""
     cur = max(1000.0, float(eq["current_capital"]))
     start = max(1000.0, float(eq["start_capital"]))
     peak = max(cur, float(eq["peak_capital"]))
-    dd_pct = (cur - peak) / peak  # <= 0.0
+    dd_pct = (cur - peak) / peak
     scale = (cur / start) if ENABLE_COMP else 1.0
     scale = min(max(scale, 0.40), 5.0)
     throttled = False
@@ -221,6 +232,24 @@ def load_universe() -> Dict[str, str]:
         if custom:
             return custom
     return dict(SECTOR_MAP)
+
+
+def already_ran_today(today_str: str) -> bool:
+    if not LAST_RUN_FILE.exists():
+        return False
+    try:
+        data = json.loads(LAST_RUN_FILE.read_text(encoding="utf-8"))
+        return data.get("last_live_date") == today_str
+    except Exception:
+        return False
+
+
+def mark_ran_today(today_str: str, status: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LAST_RUN_FILE.write_text(
+        json.dumps({"last_live_date": today_str, "status": status, "ts_ist": now_ist().isoformat()}, indent=2),
+        encoding="utf-8",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +278,6 @@ class SafeFyersClient:
 
     def _pace(self, extra_gap: float = 0.0) -> None:
         now = time.monotonic()
-        # Drop timestamps older than 61s
         self._timestamps = [t for t in self._timestamps if (now - t) < 61.0]
         if len(self._timestamps) >= self.max_per_min:
             wait = 61.2 - (now - self._timestamps[0])
@@ -271,7 +299,7 @@ class SafeFyersClient:
         msg = str(resp.get("message", ""))
         if code == -429 or "rate limit" in msg.lower():
             raise FyersRateLimitError(f"FYERS -429 Rate Limit hit during {ctx}: {resp}")
-        if code in (-15, -16, -17, -8) or "token" in msg.lower() and resp.get("s") != "ok":
+        if code in (-15, -16, -17, -8) or ("token" in msg.lower() and resp.get("s") != "ok"):
             raise FyersAuthError(f"FYERS Auth/Token expired during {ctx}: {resp}")
         return resp
 
@@ -300,7 +328,7 @@ class SafeFyersClient:
         entry_req = {
             "symbol": fyers_sym,
             "qty": int(qty),
-            "type": 2,  # Market sell on breakdown trigger
+            "type": 2,
             "side": -1,
             "productType": "INTRADAY",
             "limitPrice": 0,
@@ -314,7 +342,7 @@ class SafeFyersClient:
         sl_req = {
             "symbol": fyers_sym,
             "qty": int(qty),
-            "type": 3,  # SL-M buy protection
+            "type": 3,
             "side": 1,
             "productType": "INTRADAY",
             "limitPrice": 0,
@@ -331,11 +359,10 @@ class SafeFyersClient:
 def build_fyers_client() -> SafeFyersClient:
     if fyersModel is None:
         raise RuntimeError("fyers-apiv3 is not installed. Run: pip install fyers-apiv3")
-    client_id = os.getenv("FYERS_CLIENT_ID", "").strip()
-    access_token = os.getenv("FYERS_ACCESS_TOKEN", "").strip()
+    client_id = get_env_first("FYERS_CLIENT_ID", "FYERS_APP_ID", "CLIENT_ID")
+    access_token = get_env_first("FYERS_ACCESS_TOKEN", "FYERS_TOKEN", "ACCESS_TOKEN")
     if not client_id or not access_token:
-        raise FyersAuthError("FYERS_CLIENT_ID or FYERS_ACCESS_TOKEN environment variable is missing.")
-    # FYERS v3 accepts raw JWT or "CLIENT_ID:TOKEN" depending on version; normalize cleanly
+        raise FyersAuthError("FYERS_CLIENT_ID/FYERS_APP_ID or FYERS_ACCESS_TOKEN/FYERS_TOKEN is missing.")
     if ":" in access_token:
         access_token = access_token.split(":", 1)[1].strip()
     raw = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
@@ -346,10 +373,6 @@ def build_fyers_client() -> SafeFyersClient:
 # STAGE 1: MACRO REGIME GATE (t-1 EOD NIFTY 50)
 # ---------------------------------------------------------------------------
 def evaluate_nifty_macro(client: SafeFyersClient, today_str: str) -> Dict[str, Any]:
-    """
-    Fetches last ~120 calendar days of Nifty 50 daily candles and evaluates ONLY
-    confirmed t-1 EOD bars (strictly < today_str) so zero lookahead or live noise.
-    """
     end_dt = datetime.strptime(today_str, "%Y-%m-%d") - timedelta(days=1)
     start_dt = end_dt - timedelta(days=130)
     resp = client.history(
@@ -477,7 +500,7 @@ def load_or_build_premarket_cache(
 
     log(f"[PREP START] Building baseline for {len(universe)} stocks (paced <= {DATA_API_MAX_PER_MIN}/min)...")
     end_dt = datetime.strptime(today_str, "%Y-%m-%d") - timedelta(days=1)
-    start_dt = end_dt - timedelta(days=34)  # ~22+ trading days -> enough for 14D ATR + 14D 09:15 vol
+    start_dt = end_dt - timedelta(days=34)
     stocks_data: Dict[str, Dict[str, Any]] = {}
     failed: List[str] = []
 
@@ -542,9 +565,9 @@ def load_or_build_premarket_cache(
 
 
 # ---------------------------------------------------------------------------
-# STAGE 2: EXACT 09:20:02 IST SCAN (3 BATCH QUOTES + SHORTLIST HISTORY VERIFY)
+# STAGE 2: EXACT 09:20:03 IST SCAN (3 BATCH QUOTES + SHORTLIST HISTORY VERIFY)
 # ---------------------------------------------------------------------------
-def fetch_today_0915_candle(client: SafeFyersClient, fyers_sym: str, today_str: str) -> Optional[Dict[str, float]]:
+def fetch_today_5m_candle(client: SafeFyersClient, fyers_sym: str, today_str: str, target_hhmm: str) -> Optional[Dict[str, float]]:
     resp = client.history(
         {
             "symbol": fyers_sym,
@@ -558,7 +581,7 @@ def fetch_today_0915_candle(client: SafeFyersClient, fyers_sym: str, today_str: 
     )
     for row in resp.get("candles") or []:
         dt = datetime.fromtimestamp(row[0], tz=IST)
-        if dt.strftime("%Y-%m-%d") == today_str and dt.strftime("%H:%M") == "09:15":
+        if dt.strftime("%Y-%m-%d") == today_str and dt.strftime("%H:%M") == target_hhmm:
             return {
                 "o": float(row[1]),
                 "h": float(row[2]),
@@ -575,11 +598,8 @@ def run_0920_scan(
     baselines: Dict[str, Dict[str, Any]],
     today_str: str,
 ) -> Tuple[Optional[str], List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Returns (block_reason_or_None, selected_signals, scan_meta)
-    """
     # Step A: Nifty 09:15 candle check (1 API call)
-    nf_bar = fetch_today_0915_candle(client, NIFTY_SYMBOL, today_str)
+    nf_bar = fetch_today_5m_candle(client, NIFTY_SYMBOL, today_str, "09:15")
     if not nf_bar:
         return "Nifty 09:15 candle not available yet (market holiday or API delay).", [], {}
 
@@ -611,15 +631,12 @@ def run_0920_scan(
             continue
         lp = float(q.get("lp") or 0.0)
         op = float(q.get("open_price") or 0.0)
-        lo = float(q.get("low_price") or lp)
-        vol = float(q.get("volume") or 0.0)
         if lp <= 0 or op <= 0:
             continue
         rec = sec_red.setdefault(b["sec"], [0, 0])
         rec[0] += int(lp < b["pc"] and lp < op)
         rec[1] += 1
 
-    # Identify pre-filtered candidates before making exact 09:15 history calls
     for sym, b in baselines.items():
         if b["pc"] <= 100.0 or b["atr_pct"] < 2.2 or b["v5_avg"] <= 0:
             continue
@@ -634,7 +651,6 @@ def run_0920_scan(
         lp = float(q.get("lp") or 0.0)
         op = float(q.get("open_price") or 0.0)
         vol = float(q.get("volume") or 0.0)
-        # Loose quote pre-filter (exact candle check happens next)
         if lp <= op * 1.002 and (vol / b["v5_avg"]) >= 1.50:
             shortlist_keys.append(sym)
 
@@ -644,7 +660,7 @@ def run_0920_scan(
     verified: List[Dict[str, Any]] = []
     for sym in shortlist_keys:
         b = baselines[sym]
-        bar = fetch_today_0915_candle(client, b["fyers_sym"], today_str)
+        bar = fetch_today_5m_candle(client, b["fyers_sym"], today_str, "09:15")
         if not bar:
             continue
         op0, hi0, lo0, cl0, v0 = bar["o"], bar["h"], bar["l"], bar["c"], bar["v"]
@@ -673,6 +689,8 @@ def run_0920_scan(
                 "sym": b["sym"],
                 "fyers_sym": b["fyers_sym"],
                 "sec": b["sec"],
+                "hi0": hi0,
+                "lo0": lo0,
                 "trig": trig,
                 "sl": sl,
                 "sl_pct": round(sl_pct, 2),
@@ -732,17 +750,58 @@ def run_0920_scan(
 
 
 # ---------------------------------------------------------------------------
-# STAGE 3: LIVE MONITOR (09:20-09:25 SL-CANCEL | 09:25-10:30 TRIGGER)
+# STAGE 3: LIVE MONITOR (EXACT 09:20-09:25 SL-CANCEL + 09:25-10:30 TRIGGER)
 # ---------------------------------------------------------------------------
+def check_0920_sl_breach_live(sig: Dict[str, Any], lp: float, day_high: float) -> bool:
+    """
+    During 09:20-09:25 IST, FYERS Quotes `high_price` is the DAY'S high (which already
+    equals hi0 == sl from the 09:15 candle!). Therefore:
+      - `lp >= sl` catches a live touch, AND
+      - `day_high > hi0 + 1e-6 and day_high >= sl` catches a wick spike above 09:15 high,
+    without falsely cancelling on the 09:15 candle's own high!
+    """
+    sl = float(sig["sl"])
+    hi0 = float(sig["hi0"])
+    if lp >= sl:
+        return True
+    if day_high > (hi0 + 1e-6) and day_high >= sl:
+        return True
+    return False
+
+
+def verify_0920_candle_exact(client: SafeFyersClient, signals: List[Dict[str, Any]], today_str: str) -> None:
+    """At 09:25:03 IST, verify exact 09:20 5-min candle High >= SL (matches backtest h_a[1] >= sl_px)."""
+    for s in signals:
+        if s["status"] != "WATCHING":
+            continue
+        bar_920 = fetch_today_5m_candle(client, s["fyers_sym"], today_str, "09:20")
+        if bar_920 and bar_920["h"] >= float(s["sl"]):
+            s["status"] = "CANCELLED_SL_0920"
+            log(f"[CANCELLED EXACT 09:20] {s['sym']} 09:20 High {bar_920['h']} >= SL {s['sl']}")
+            send_telegram(
+                f"🚫 <b>SETUP CANCELLED (09:20 Candle High >= SL)</b>\n"
+                f"Stock: <b>{s['sym']}</b> ({s['sec']})\n"
+                f"09:20 High: <code>{bar_920['h']}</code> | SL: <code>{s['sl']}</code>\n"
+                f"Exact backtest guard triggered. Skip trade."
+            )
+
+
 def monitor_signals(client: SafeFyersClient, signals: List[Dict[str, Any]], today_str: str) -> None:
     if not signals:
         return
     f_syms = [s["fyers_sym"] for s in signals]
+    checked_0920_exact = False
     log(f"[MONITOR] Tracking {len(signals)} signal(s) until 10:30 IST (single batch quote / 10s)...")
 
     while True:
         now = now_ist()
         hhmm = now.strftime("%H:%M")
+        hhmmss = now.strftime("%H:%M:%S")
+
+        # Once 09:25:03 passes, run exact 09:20 5-min candle SL-cancel verification once
+        if (not checked_0920_exact) and hhmmss >= "09:25:03":
+            verify_0920_candle_exact(client, signals, today_str)
+            checked_0920_exact = True
 
         active = [s for s in signals if s["status"] == "WATCHING"]
         if not active:
@@ -772,27 +831,25 @@ def monitor_signals(client: SafeFyersClient, signals: List[Dict[str, Any]], toda
             if not q:
                 continue
             lp = float(q.get("lp") or 0.0)
-            hi = float(q.get("high_price") or lp)
+            day_hi = float(q.get("high_price") or lp)
             if lp <= 0:
                 continue
 
-            # Exact backtest rule: 09:20-09:25 candle touching SL cancels setup!
             if hhmm < "09:25":
-                if lp >= s["sl"] or hi >= s["sl"]:
+                if check_0920_sl_breach_live(s, lp, day_hi):
                     s["status"] = "CANCELLED_SL_0920"
-                    log(f"[CANCELLED] {s['sym']} touched SL {s['sl']} before 09:25 (LTP={lp}, High={hi})")
+                    log(f"[CANCELLED] {s['sym']} touched SL {s['sl']} before 09:25 (LTP={lp}, DayHigh={day_hi})")
                     send_telegram(
                         f"🚫 <b>SETUP CANCELLED (09:20-09:25 SL Touch)</b>\n"
                         f"Stock: <b>{s['sym']}</b> ({s['sec']})\n"
-                        f"SL {s['sl']} hit before 09:25 (LTP: {lp}). Skip trade."
+                        f"SL {s['sl']} breached before 09:25 (LTP: {lp}). Skip trade."
                     )
             else:
-                # 09:25 - 10:30 Entry Window
                 if lp <= s["trig"]:
                     mode_tag = "PAPER (DRY_RUN)" if (DRY_RUN or not ENABLE_LIVE_ORDERS) else "LIVE ORDER"
                     s["status"] = "TRIGGERED"
                     s["fill_px"] = lp
-                    s["fill_time"] = now.strftime("%H:%M:%S")
+                    s["fill_time"] = hhmmss
                     order_note = "Paper mode only — no broker order placed."
                     if (not DRY_RUN) and ENABLE_LIVE_ORDERS:
                         try:
@@ -833,10 +890,8 @@ def sleep_until_ist(target_hhmmss: str) -> None:
 # MAIN ENTRYPOINT
 # ---------------------------------------------------------------------------
 def run_eod_prep() -> None:
-    """Run after 16:00 IST on BEAR days (or manually) to build fresh cache for next morning."""
     client = build_fyers_client()
     universe = load_universe()
-    # Tomorrow's scan uses today's EOD as t-1
     tomorrow_str = (now_ist() + timedelta(days=1)).strftime("%Y-%m-%d")
     macro = evaluate_nifty_macro(client, tomorrow_str)
     log(f"[EOD CHECK] Regime for next session: {macro['regime']} | {macro['reason']}")
@@ -851,10 +906,21 @@ def run_eod_prep() -> None:
     )
 
 
-def run_live_morning(skip_wait: bool = False) -> None:
-    today_str = now_ist().strftime("%Y-%m-%d")
+def run_live_morning(skip_wait: bool = False, force_rerun: bool = False) -> None:
+    now = now_ist()
+    today_str = now.strftime("%Y-%m-%d")
     mode_lbl = "PAPER (DRY_RUN=1)" if (DRY_RUN or not ENABLE_LIVE_ORDERS) else "LIVE EXECUTION"
-    log(f"=== S1_C1_WHIPSAW_ER20 | {today_str} | {mode_lbl} | RiskMult={RISK_MULT}x ===")
+    log(f"=== S1_C1_WHIPSAW_ER20 v2 | {today_str} | {mode_lbl} | RiskMult={RISK_MULT}x ===")
+
+    # Guard 1: Prevent duplicate run on same day (e.g. cron-job.org + GitHub schedule overlap)
+    if (not force_rerun) and already_ran_today(today_str):
+        log(f"[SKIP] Already ran live scan for {today_str}. Use --force-rerun to override.")
+        return
+
+    # Guard 2: Prevent late queued runs after 10:30 IST from burning API calls
+    if (not skip_wait) and now.strftime("%H:%M") >= "10:30":
+        log("[SKIP] Current time >= 10:30 IST — morning entry window already closed.")
+        return
 
     try:
         client = build_fyers_client()
@@ -865,6 +931,7 @@ def run_live_morning(skip_wait: bool = False) -> None:
         log(f"[MACRO] {macro['regime']} | {macro['reason']} | as_of={macro['as_of_date']}")
 
         if not macro["allow_trade"]:
+            mark_ran_today(today_str, macro["regime"])
             send_telegram(
                 f"🟡 <b>S1 NO TRADE TODAY ({today_str})</b>\n"
                 f"Regime: <b>{macro['regime']}</b>\n"
@@ -873,16 +940,16 @@ def run_live_morning(skip_wait: bool = False) -> None:
             )
             return
 
-        # Stage 1B: Pre-market baseline cache (0 calls if EOD cache is fresh; else ~3 min paced)
+        # Stage 1B: Pre-market baseline cache
         baselines = load_or_build_premarket_cache(client, universe, macro["as_of_date"], today_str)
 
-        # Wait until 09:20:03 IST so 09:15 5-min candle is finalized on NSE/FYERS
         if not skip_wait:
             sleep_until_ist("09:20:03")
 
         # Stage 2: Exact 09:20 Scan
         block_reason, signals, meta = run_0920_scan(client, macro, baselines, today_str)
         if block_reason:
+            mark_ran_today(today_str, "BLOCKED_0920")
             log(f"[09:20 BLOCKED] {block_reason}")
             send_telegram(
                 f"🟠 <b>S1 BLOCKED AT 09:20 ({today_str})</b>\n"
@@ -893,6 +960,7 @@ def run_live_morning(skip_wait: bool = False) -> None:
             return
 
         if not signals:
+            mark_ran_today(today_str, "ZERO_SIGNALS")
             log("[09:20 SCAN] 0 stocks passed all S1_C1_WHIPSAW_ER20 filters.")
             send_telegram(
                 f"⚪ <b>S1 BEAR ACTIVE — 0 SIGNALS ({today_str})</b>\n"
@@ -902,7 +970,8 @@ def run_live_morning(skip_wait: bool = False) -> None:
             )
             return
 
-        # Format Telegram Signal Card
+        mark_ran_today(today_str, f"SIGNALS_{len(signals)}")
+
         throt_tag = " [⚠️ DD-THROTTLE 0.60x]" if meta["throttled"] else ""
         lines = [
             f"🎯 <b>S1_C1_WHIPSAW_ER20 SIGNALS ({today_str})</b>",
@@ -941,8 +1010,7 @@ def run_live_morning(skip_wait: bool = False) -> None:
 def run_selftest() -> None:
     import tempfile
 
-    log("=== RUNNING OFFLINE MOCK SELF-TEST ===")
-    rng = np.random.default_rng(42)
+    log("=== RUNNING OFFLINE MOCK SELF-TEST (v2) ===")
 
     class MockFyers:
         def __init__(self, bear_mode: bool = True):
@@ -970,20 +1038,26 @@ def run_selftest() -> None:
 
             if sym == NIFTY_SYMBOL and res == "5":
                 ts = int(d_to.replace(hour=9, minute=15).timestamp())
-                # Slight red open (-0.25% gap, closes lower -> passes gap_whip & chg920 < 0.20)
                 return {"s": "ok", "candles": [[ts, 22400.0, 22410.0, 22320.0, 22340.0, 0]]}
 
             if res == "5" and data["range_from"] == data["range_to"]:
-                ts = int(d_to.replace(hour=9, minute=15).timestamp())
-                # Strong bearish 09:15 breakdown candle
-                return {"s": "ok", "candles": [[ts, 986.0, 988.0, 972.0, 974.0, 420000]]}
+                ts915 = int(d_to.replace(hour=9, minute=15).timestamp())
+                ts920 = int(d_to.replace(hour=9, minute=20).timestamp())
+                # TCS stays below SL in 09:20 bar; INFY breaches SL in 09:20 bar
+                hi920 = 989.0 if "INFY" in sym else 982.0
+                return {
+                    "s": "ok",
+                    "candles": [
+                        [ts915, 986.0, 988.0, 972.0, 974.0, 420000],
+                        [ts920, 975.0, hi920, 973.0, 976.0, 150000],
+                    ],
+                }
 
-            # Multi-day 5m history for stock baseline
             px = 1040.0
             cur = d_from
             while cur <= d_to:
                 if cur.weekday() < 5:
-                    px = px * 0.998  # slight downtrend -> stk_5dn = True
+                    px = px * 0.998
                     for m in (0, 5, 10):
                         ts = int((cur.replace(hour=9, minute=15) + timedelta(minutes=m)).timestamp())
                         hi = px * 1.016
@@ -995,65 +1069,78 @@ def run_selftest() -> None:
 
         def quotes(self, data: Dict[str, Any]) -> Dict[str, Any]:
             syms = data["symbols"].split(",")
-            out = []
-            for s in syms:
-                out.append(
+            return {
+                "s": "ok",
+                "d": [
                     {
                         "n": s,
                         "s": "ok",
                         "v": {"lp": 974.0, "open_price": 986.0, "high_price": 988.0, "low_price": 972.0, "volume": 420000},
                     }
-                )
-            return {"s": "ok", "d": out}
+                    for s in syms
+                ],
+            }
 
-    global STATE_DIR, CACHE_FILE, EQUITY_FILE, SIGNALS_FILE
+    global STATE_DIR, CACHE_FILE, EQUITY_FILE, SIGNALS_FILE, LAST_RUN_FILE
     orig_state = STATE_DIR
     with tempfile.TemporaryDirectory() as td:
         STATE_DIR = Path(td)
         CACHE_FILE = STATE_DIR / "premarket_cache.json"
         EQUITY_FILE = STATE_DIR / "equity_state.json"
         SIGNALS_FILE = STATE_DIR / "today_signals.json"
+        LAST_RUN_FILE = STATE_DIR / "last_run.json"
 
-        # Test 1: BULL mode must exit with 1 API call
+        # 1. BULL gate
         c_bull = SafeFyersClient(MockFyers(bear_mode=False), max_per_min=1000, min_gap_sec=0.0)
         m_bull = evaluate_nifty_macro(c_bull, "2026-12-22")
-        assert not m_bull["allow_trade"], f"Expected BULL block, got {m_bull}"
-        assert c_bull.call_count == 1
-        log(f"[PASS 1/3] BULL gate blocked cleanly with {c_bull.call_count} API call ({m_bull['regime']}).")
+        assert not m_bull["allow_trade"] and c_bull.call_count == 1
+        log(f"[PASS 1/5] BULL gate blocked with 1 API call ({m_bull['regime']}).")
 
-        # Test 2: BEAR mode + Pre-market cache + 09:20 Scan + 2.0x sizing
+        # 2. BEAR cache build + cache hit
         c_bear = SafeFyersClient(MockFyers(bear_mode=True), max_per_min=1000, min_gap_sec=0.0)
         m_bear = evaluate_nifty_macro(c_bear, "2026-12-22")
-        assert m_bear["allow_trade"], f"Expected BEAR_ACTIVE, got {m_bear}"
+        assert m_bear["allow_trade"]
         mini_univ = {k: SECTOR_MAP[k] for k in ["TCS", "INFY", "WIPRO", "HCLTECH", "HDFCBANK", "ICICIBANK", "SBIN"]}
-        # Speed up mock by bypassing 1.58s bulk sleep via monkeypatch
         orig_hist = c_bear.history
         c_bear.history = lambda payload, bulk_pace=False: orig_hist(payload, bulk_pace=False)
         bases = load_or_build_premarket_cache(c_bear, mini_univ, m_bear["as_of_date"], "2026-12-22")
-        assert len(bases) == len(mini_univ)
-
-        # Ensure cache hit uses 0 calls
         calls_before = c_bear.call_count
         bases2 = load_or_build_premarket_cache(c_bear, mini_univ, m_bear["as_of_date"], "2026-12-22")
-        assert c_bear.call_count == calls_before
-        log(f"[PASS 2/3] Cache build ({len(bases)} stocks) + Cache hit (0 API calls) verified.")
+        assert len(bases) == len(mini_univ) and c_bear.call_count == calls_before
+        log("[PASS 2/5] Cache build + Cache hit (0 API calls) verified.")
 
-        # Adjust macro pc so mock Nifty 09:15 bar passes gap/chg920 check
+        # 3. 09:20 scan + sizing
         m_bear["pc"] = 22450.0
         blk, sigs, meta = run_0920_scan(c_bear, m_bear, bases2, "2026-12-22")
-        assert blk is None, f"Unexpected block: {blk}"
-        assert 1 <= len(sigs) <= MAX_DAILY_SLOTS, f"Expected 1..3 signals, got {sigs}"
-        log(f"[PASS 3/3] 09:20 Scan produced {len(sigs)} signals: {[(s['sym'], s['trig'], s['sl'], s['qty'], s['risk_rs']) for s in sigs]}")
+        assert blk is None and len(sigs) == 2
+        log(f"[PASS 3/5] 09:20 Scan produced {len(sigs)} signals: {[(s['sym'], s['trig'], s['sl'], s['qty']) for s in sigs]}")
+
+        # 4. Verify 09:20-09:25 SL-Cancel fix (day_high == hi0 == sl MUST NOT falsely cancel!)
+        s_tcs = sigs[0]
+        assert not check_0920_sl_breach_live(s_tcs, lp=975.0, day_high=988.0), "False cancel on 09:15 high!"
+        assert check_0920_sl_breach_live(s_tcs, lp=988.0, day_high=988.0), "Failed to cancel on live LTP >= SL!"
+        assert check_0920_sl_breach_live(s_tcs, lp=980.0, day_high=988.10), "Failed to cancel on new high > hi0!"
+        verify_0920_candle_exact(c_bear, sigs, "2026-12-22")
+        st_map = {s["sym"]: s["status"] for s in sigs}
+        assert st_map["TCS"] == "WATCHING" and st_map["INFY"] == "CANCELLED_SL_0920", f"Unexpected statuses: {st_map}"
+        log(f"[PASS 4/5] 09:20-09:25 SL-Cancel exact guard verified: {st_map}")
+
+        # 5. Duplicate-run guard
+        assert not already_ran_today("2026-12-22")
+        mark_ran_today("2026-12-22", "SIGNALS_2")
+        assert already_ran_today("2026-12-22")
+        log("[PASS 5/5] Duplicate-run guard verified.")
 
     STATE_DIR = orig_state
-    log("=== ALL SELF-TESTS PASSED ===")
+    log("=== ALL 5 SELF-TESTS PASSED ===")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="S1_C1_WHIPSAW_ER20 FYERS v3 Scanner")
+    parser = argparse.ArgumentParser(description="S1_C1_WHIPSAW_ER20 FYERS v3 Scanner (v2)")
     parser.add_argument("--mode", choices=["live", "eod_prep", "selftest"], default="live")
-    parser.add_argument("--skip-wait", action="store_true", help="Do not wait for 09:20:03 IST (for testing)")
-    parser.add_argument("--update-equity", type=float, default=None, help="Update current capital & peak in state/equity_state.json")
+    parser.add_argument("--skip-wait", action="store_true", help="Do not wait for 09:20:03 IST")
+    parser.add_argument("--force-rerun", action="store_true", help="Ignore same-day duplicate guard")
+    parser.add_argument("--update-equity", type=float, default=None, help="Update current capital & peak")
     args = parser.parse_args()
 
     if args.update_equity is not None:
@@ -1064,4 +1151,4 @@ if __name__ == "__main__":
     elif args.mode == "eod_prep":
         run_eod_prep()
     else:
-        run_live_morning(skip_wait=args.skip_wait)
+        run_live_morning(skip_wait=args.skip_wait, force_rerun=args.force_rerun)
