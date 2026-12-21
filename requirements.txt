@@ -1,5 +1,4 @@
-fyers-apiv3
-pyotp
-pandas
-numpy
-requests
+fyers-apiv3>=3.1.0
+requests>=2.31.0
+numpy>=1.26.0
+pandas>=2.1.0
