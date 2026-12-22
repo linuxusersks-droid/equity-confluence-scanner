@@ -83,6 +83,7 @@ jobs:
           ENABLE_COMP: "1"
           THROT_DD: "0.10"
           DRY_RUN: "0"
+          ENABLE_LIVE_ORDERS: "YES_I_AM_SURE"
           DATA_API_MAX_PER_MIN: "38"
         run: |
           MODE="live"
