@@ -1,7 +1,7 @@
 name: S1_C1_WHIPSAW_ER20 FYERS Scanner
 
 on:
-  # 1) cron-job.org -> workflow_dispatch (DEFAULT is now "live", so empty payload {"ref":"main"} works!)
+  # 1) cron-job.org -> workflow_dispatch (default "live" works with {"ref":"main"})
   workflow_dispatch:
     inputs:
       mode:
@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
 
-  # 2) cron-job.org -> repository_dispatch webhook support
+  # 2) Optional repository_dispatch webhook support
   repository_dispatch:
     types:
       - run-s1-live
@@ -32,7 +32,7 @@ on:
       - run-scanner
       - trigger-orb
 
-  # 3) Built-in backup schedules (Duplicate-run guard prevents double execution with cron-job.org)
+  # 3) Built-in backup schedules (duplicate-run guard prevents double execution)
   schedule:
     # 08:50 IST (03:20 UTC) Mon-Fri backup morning trigger
     - cron: "20 3 * * 1-5"
@@ -56,6 +56,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install Dependencies
         run: pip install --no-cache-dir -r requirements.txt
@@ -70,10 +71,13 @@ jobs:
 
       - name: Run S1_C1_WHIPSAW_ER20 Engine
         env:
-          FYERS_CLIENT_ID: ${{ secrets.FYERS_CLIENT_ID || secrets.FYERS_APP_ID }}
-          FYERS_ACCESS_TOKEN: ${{ secrets.FYERS_ACCESS_TOKEN || secrets.FYERS_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TG_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.TG_CHAT_ID }}
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           START_CAPITAL: "27000"
           RISK_MULT: "2.0"
           ENABLE_COMP: "1"
