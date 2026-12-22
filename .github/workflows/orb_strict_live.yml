@@ -1,38 +1,107 @@
-name: ORB5_PRO SHORT Live
+name: S1_C1_WHIPSAW_ER20 FYERS Scanner
 
 on:
+  # 1) cron-job.org -> workflow_dispatch (default "live" works with {"ref":"main"})
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode (live | eod_prep | selftest)"
+        required: false
+        default: "live"
+        type: choice
+        options:
+          - live
+          - eod_prep
+          - selftest
+      skip_wait:
+        description: "Skip waiting until 09:20:03 IST (for manual testing)"
+        required: false
+        default: false
+        type: boolean
+      force_rerun:
+        description: "Ignore same-day duplicate run guard"
+        required: false
+        default: false
+        type: boolean
+
+  # 2) Optional repository_dispatch webhook support
+  repository_dispatch:
+    types:
+      - run-s1-live
+      - run-s1-eod
+      - run-scanner
+      - trigger-orb
+
+  # 3) Built-in backup schedules (duplicate-run guard prevents double execution)
+  schedule:
+    # 08:50 IST (03:20 UTC) Mon-Fri backup morning trigger
+    - cron: "20 3 * * 1-5"
+    # 16:15 IST (10:45 UTC) Mon-Fri EOD cache builder (0 stock calls on BULL/CHOP)
+    - cron: "45 10 * * 1-5"
+
+concurrency:
+  group: s1-fyers-scanner
+  cancel-in-progress: false
 
 jobs:
-  scan:
+  run-scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 125
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
-      - run: pip install -r requirements.txt
-      - name: Run ORB5_PRO SHORT Scanner
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore Pre-Market & Equity State Cache
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: s1-state-${{ github.run_id }}
+          restore-keys: |
+            s1-state-
+
+      - name: Run S1_C1_WHIPSAW_ER20 Engine
         env:
+          # Exact existing FYERS TOTP Auto-Login secrets from your repo
           FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
           FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
           FYERS_ID: ${{ secrets.FYERS_ID }}
           FYERS_PIN: ${{ secrets.FYERS_PIN }}
           FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          # Telegram alerts
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TOP_N: '3'
-          MIN_RVOL: '2.0'
-          MIN_BODY_RATIO: '0.45'
-          MIN_SL_PCT: '0.40'
-          MAX_SL_PCT: '3.50'
-          NIFTY_MAX_CHG: '0.20'
-          MAX_WORKERS: '2'
-          CAPITAL: '25000'
-          RISK_RS: '500'
-          SEND_EMPTY: '1'
-          REQUEST_DELAY: "1.25"
-
-        run: python orb_strict_live.py
+          # Strategy & Risk Lock (08_2.0x_COMP_THROT10 | Pure Cash Rs 27,000)
+          START_CAPITAL: "27000"
+          RISK_MULT: "2.0"
+          ENABLE_COMP: "1"
+          THROT_DD: "0.10"
+          DRY_RUN: "1"
+          DATA_API_MAX_PER_MIN: "38"
+        run: |
+          MODE="live"
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode || 'live' }}"
+            if [ "${{ inputs.skip_wait }}" = "true" ]; then EXTRA="${EXTRA} --skip-wait"; fi
+            if [ "${{ inputs.force_rerun }}" = "true" ]; then EXTRA="${EXTRA} --force-rerun"; fi
+          elif [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            if [ "${{ github.event.action }}" = "run-s1-eod" ]; then
+              MODE="eod_prep"
+            else
+              MODE="live"
+            fi
+          elif [ "${{ github.event.schedule }}" = "45 10 * * 1-5" ]; then
+            MODE="eod_prep"
+          fi
+          echo "Event=${{ github.event_name }} | Running mode=${MODE} ${EXTRA}"
+          python3 -u s1_fyers_live.py --mode "${MODE}" ${EXTRA}
