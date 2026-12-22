@@ -1,0 +1,59 @@
+name: All-Weather Phase 1A Tournament (3Y Daily)
+
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_data:
+        description: "Force re-fetch 3Y Daily data from FYERS (default uses cache)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run-tournament:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore 3Y Daily Cache
+        uses: actions/cache@v4
+        with:
+          path: bt_daily_cache
+          key: all-weather-daily-v1-${{ github.run_id }}
+          restore-keys: |
+            all-weather-daily-v1-
+
+      - name: Run All-Weather Phase 1A Tournament
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          START_CAPITAL: "27000"
+          MAX_CNC_SLOTS: "2"
+          DATA_API_MAX_PER_MIN: "38"
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.refresh_data }}" = "true" ]; then EXTRA="--refresh-data"; fi
+          python3 -u backtest_all_weather.py ${EXTRA}
+
+      - name: Upload Tournament Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-weather-phase1a-report
+          path: bt_reports/
