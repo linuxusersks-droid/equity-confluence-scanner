@@ -82,7 +82,7 @@ jobs:
           RISK_MULT: "2.0"
           ENABLE_COMP: "1"
           THROT_DD: "0.10"
-          DRY_RUN: "1"
+          DRY_RUN: "0"
           DATA_API_MAX_PER_MIN: "38"
         run: |
           MODE="live"
