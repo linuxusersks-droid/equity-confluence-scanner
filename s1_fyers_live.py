@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
 """
-S1_C1_WHIPSAW_ER20 — Zero-Bottleneck FYERS v3 Standard Plan Live/Paper Scanner
-==============================================================================
+S1_C1_WHIPSAW_ER20 — Zero-Bottleneck FYERS v3 Standard Plan Live/Paper Scanner (v3)
+===================================================================================
 Strategy Lock : S1_C1_WHIPSAW_ER20 (123 NSE Cash Stocks | Bear-Only Morning Short)
 Sizing Lock   : 08_2.0x_COMP_THROT10 (Base Rs 1,400 / Rs 800 | Dynamic Compounding | -10% DD -> 0.60x)
+Auth          : Built-in FYERS v3 TOTP Auto-Login (FYERS_ID + FYERS_TOTP_KEY + FYERS_PIN +
+                FYERS_APP_ID + FYERS_SECRET_KEY) + optional pre-generated FYERS_ACCESS_TOKEN.
 API Guard     : Built for FYERS Free Standard Plan (50 req/min Data API | 50 symbols/Quotes batch)
 Triggers      : Ready for cron-job.org webhooks (workflow_dispatch / repository_dispatch) & GitHub schedule
 Safety        : DRY_RUN=1 by default (Paper-Trade + Telegram Alerts). Live order placement requires
                 BOTH DRY_RUN=0 AND ENABLE_LIVE_ORDERS=YES_I_AM_SURE.
-
-Key Fixes in v2:
-  1. Fixed 09:20-09:25 SL-Cancel false-trigger bug: FYERS Quotes `high_price` is day high (already == hi0 == SL).
-     Now uses `lp >= sl` or `(day_high > hi0 and day_high >= sl)` during 09:20-09:25, PLUS exact 09:20 5-min
-     candle high check at 09:25:03 IST before activating 09:25-10:30 entry window.
-  2. Added duplicate-run guard (`state/last_run.json`) + post-10:30 cutoff so cron-job.org + GitHub schedule
-     never double-fire or waste API calls.
-  3. Added flexible env fallbacks for existing FYERS/Telegram GitHub Secrets.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import math
 import os
+import re
+import struct
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import requests
@@ -60,6 +60,7 @@ CACHE_FILE = STATE_DIR / "premarket_cache.json"
 EQUITY_FILE = STATE_DIR / "equity_state.json"
 SIGNALS_FILE = STATE_DIR / "today_signals.json"
 LAST_RUN_FILE = STATE_DIR / "last_run.json"
+TOKEN_CACHE_FILE = STATE_DIR / "fyers_token_cache.json"
 
 NIFTY_SYMBOL = "NSE:NIFTY50-INDEX"
 
@@ -253,7 +254,7 @@ def mark_ran_today(today_str: str, status: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# FYERS RATE-LIMITED CLIENT WRAPPER
+# FYERS v3 TOTP AUTO-LOGIN (RFC 6238 Pure-Python + Smart Redirect URI Match)
 # ---------------------------------------------------------------------------
 class FyersRateLimitError(RuntimeError):
     pass
@@ -263,6 +264,199 @@ class FyersAuthError(RuntimeError):
     pass
 
 
+def generate_totp(secret_b32: str, for_time: Optional[float] = None, interval: int = 30, digits: int = 6) -> str:
+    """RFC 6238 TOTP generator (zero external dependency, matches pyotp.TOTP exactly)."""
+    cleaned = re.sub(r"\s+", "", secret_b32).upper()
+    pad = (-len(cleaned)) % 8
+    key = base64.b32decode(cleaned + ("=" * pad), casefold=True)
+    t_now = time.time() if for_time is None else float(for_time)
+    counter = int(t_now // interval)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def _discover_redirect_uris() -> List[str]:
+    """
+    Collects candidate redirect_uris in priority order:
+      1. Explicit FYERS_REDIRECT_URI env var
+      2. Any redirect_uri literal found in existing orb_strict_live.py (same repo!)
+      3. Standard FYERS v3 defaults
+    """
+    uris: List[str] = []
+    env_uri = get_env_first("FYERS_REDIRECT_URI", "REDIRECT_URI")
+    if env_uri:
+        uris.append(env_uri)
+
+    # Auto-detect redirect_uri from existing orb_strict_live.py in repo if present
+    for fname in ("orb_strict_live.py", "fyers_login.py", "login.py"):
+        p = Path(fname)
+        if p.exists():
+            try:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                for m in re.findall(r"""redirect_uri["']?\s*[:=]\s*["'](https?://[^"'\s]+)["']""", txt, flags=re.I):
+                    if m not in uris:
+                        uris.append(m)
+                for m in re.findall(r"""REDIRECT_URI\s*=\s*["'](https?://[^"'\s]+)["']""", txt):
+                    if m not in uris:
+                        uris.append(m)
+            except Exception:
+                pass
+
+    defaults = [
+        "https://trade.fyers.in/api-login/redirect-uri/index.html",
+        "https://127.0.0.1/",
+        "https://127.0.0.1",
+        "https://127.0.0.1:5000/",
+        "https://www.google.com/",
+        "https://www.google.com",
+        "https://localhost/",
+    ]
+    for d in defaults:
+        if d not in uris:
+            uris.append(d)
+    return uris
+
+
+def _normalize_client_id(raw_app_id: str) -> Tuple[str, str, str]:
+    """Returns (full_client_id, app_id_prefix, app_type)."""
+    raw = raw_app_id.strip()
+    if "-" in raw:
+        prefix, app_type = raw.rsplit("-", 1)
+        return raw, prefix, app_type
+    return f"{raw}-100", raw, "100"
+
+
+def _load_cached_daily_token(today_str: str, client_id: str) -> Optional[str]:
+    if not TOKEN_CACHE_FILE.exists():
+        return None
+    try:
+        data = json.loads(TOKEN_CACHE_FILE.read_text(encoding="utf-8"))
+        if data.get("date") == today_str and data.get("client_id") == client_id and data.get("access_token"):
+            return str(data["access_token"])
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_daily_token(today_str: str, client_id: str, token: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        TOKEN_CACHE_FILE.write_text(
+            json.dumps({"date": today_str, "client_id": client_id, "access_token": token}, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def fyers_totp_auto_login(
+    fy_id: str,
+    totp_key: str,
+    pin: str,
+    raw_app_id: str,
+    secret_key: str,
+    session: Optional[requests.Session] = None,
+) -> Tuple[str, str]:
+    """
+    Executes FYERS v3 headless TOTP login and returns (full_client_id, access_token).
+    Matches FYERS Vagator v2 + API v3 flow used in automated GitHub Actions scanners.
+    """
+    sess = session or requests.Session()
+    sess.headers.update({"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
+
+    full_client_id, app_id_prefix, app_type = _normalize_client_id(raw_app_id)
+    fy_id_b64 = base64.b64encode(fy_id.strip().encode("utf-8")).decode("utf-8")
+    pin_b64 = base64.b64encode(pin.strip().encode("utf-8")).decode("utf-8")
+
+    # Step 1: Send login OTP
+    r1 = sess.post(
+        "https://api-t2.fyers.in/vagator/v2/send_login_otp_v2",
+        json={"fy_id": fy_id_b64, "app_id": "2"},
+        timeout=20,
+    ).json()
+    req_key = r1.get("request_key")
+    if not req_key:
+        raise FyersAuthError(f"Step 1 send_login_otp_v2 failed: {r1}")
+
+    # Wait if current 30s TOTP window is about to roll over (last 3 seconds)
+    if session is None and (int(time.time()) % 30) >= 27:
+        time.sleep(4.0)
+
+    # Step 2: Verify TOTP
+    otp_code = generate_totp(totp_key)
+    r2 = sess.post(
+        "https://api-t2.fyers.in/vagator/v2/verify_otp",
+        json={"request_key": req_key, "otp": otp_code},
+        timeout=20,
+    ).json()
+    req_key2 = r2.get("request_key")
+    if not req_key2:
+        raise FyersAuthError(f"Step 2 verify_otp failed: {r2}")
+
+    # Step 3: Verify 4-digit PIN
+    r3 = sess.post(
+        "https://api-t2.fyers.in/vagator/v2/verify_pin_v2",
+        json={"request_key": req_key2, "identity_type": "pin", "identifier": pin_b64},
+        timeout=20,
+    ).json()
+    trade_token = (r3.get("data") or {}).get("access_token")
+    if not trade_token:
+        raise FyersAuthError(f"Step 3 verify_pin_v2 failed: {r3}")
+
+    # Step 4: Get auth_code via /api/v3/token (probing redirect_uris cleanly)
+    auth_code = None
+    last_err = None
+    for redir in _discover_redirect_uris():
+        r4 = sess.post(
+            "https://api-t1.fyers.in/api/v3/token",
+            headers={"Authorization": f"Bearer {trade_token}"},
+            json={
+                "fyers_id": fy_id.strip(),
+                "app_id": app_id_prefix,
+                "redirect_uri": redir,
+                "appType": app_type,
+                "code_challenge": "",
+                "state": "None",
+                "scope": "",
+                "nonce": "",
+                "response_type": "code",
+                "create_cookie": True,
+            },
+            timeout=20,
+        ).json()
+        url_str = r4.get("Url") or r4.get("url") or ""
+        if url_str:
+            qs = parse_qs(urlparse(url_str).query)
+            if qs.get("auth_code"):
+                auth_code = qs["auth_code"][0]
+                log(f"[AUTH] FYERS TOTP login auth_code obtained (redirect_uri={redir})")
+                break
+        last_err = f"redir={redir} -> {r4}"
+
+    if not auth_code:
+        raise FyersAuthError(f"Step 4 /api/v3/token failed (set FYERS_REDIRECT_URI if custom). Last: {last_err}")
+
+    # Step 5: Exchange auth_code for API v3 access_token
+    app_hash = hashlib.sha256(f"{full_client_id}:{secret_key.strip()}".encode("utf-8")).hexdigest()
+    r5 = sess.post(
+        "https://api-t1.fyers.in/api/v3/validate-authcode",
+        json={"grant_type": "authorization_code", "appIdHash": app_hash, "code": auth_code},
+        timeout=20,
+    ).json()
+    access_token = r5.get("access_token")
+    if not access_token:
+        raise FyersAuthError(f"Step 5 validate-authcode failed: {r5}")
+
+    log(f"[AUTH] FYERS v3 access_token generated successfully for {full_client_id}.")
+    return full_client_id, str(access_token)
+
+
+# ---------------------------------------------------------------------------
+# FYERS RATE-LIMITED CLIENT WRAPPER
+# ---------------------------------------------------------------------------
 class SafeFyersClient:
     """
     Wraps FYERS v3 client with a strict rolling 60-second window limiter
@@ -356,17 +550,50 @@ class SafeFyersClient:
         return r_en, r_sl
 
 
-def build_fyers_client() -> SafeFyersClient:
+def build_fyers_client(force_fresh_login: bool = False) -> SafeFyersClient:
     if fyersModel is None:
         raise RuntimeError("fyers-apiv3 is not installed. Run: pip install fyers-apiv3")
-    client_id = get_env_first("FYERS_CLIENT_ID", "FYERS_APP_ID", "CLIENT_ID")
+
+    raw_app_id = get_env_first("FYERS_APP_ID", "FYERS_CLIENT_ID", "CLIENT_ID")
     access_token = get_env_first("FYERS_ACCESS_TOKEN", "FYERS_TOKEN", "ACCESS_TOKEN")
-    if not client_id or not access_token:
-        raise FyersAuthError("FYERS_CLIENT_ID/FYERS_APP_ID or FYERS_ACCESS_TOKEN/FYERS_TOKEN is missing.")
-    if ":" in access_token:
-        access_token = access_token.split(":", 1)[1].strip()
-    raw = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
-    return SafeFyersClient(raw)
+    today_str = now_ist().strftime("%Y-%m-%d")
+
+    if not raw_app_id:
+        raise FyersAuthError("FYERS_APP_ID / FYERS_CLIENT_ID secret is missing.")
+
+    full_client_id, _, _ = _normalize_client_id(raw_app_id)
+
+    # Priority 1: Explicit static FYERS_ACCESS_TOKEN if provided
+    if access_token and not force_fresh_login:
+        if ":" in access_token:
+            access_token = access_token.split(":", 1)[1].strip()
+        raw = fyersModel.FyersModel(client_id=full_client_id, token=access_token, is_async=False, log_path="")
+        return SafeFyersClient(raw)
+
+    # Priority 2: Cached same-day auto-generated token
+    if not force_fresh_login:
+        cached_tok = _load_cached_daily_token(today_str, full_client_id)
+        if cached_tok:
+            log(f"[AUTH] Reusing cached same-day FYERS token for {full_client_id}.")
+            raw = fyersModel.FyersModel(client_id=full_client_id, token=cached_tok, is_async=False, log_path="")
+            return SafeFyersClient(raw)
+
+    # Priority 3: Built-in FYERS v3 TOTP Auto-Login
+    fy_id = get_env_first("FYERS_ID", "FYERS_USER_ID")
+    totp_key = get_env_first("FYERS_TOTP_KEY", "TOTP_KEY")
+    pin = get_env_first("FYERS_PIN", "PIN")
+    secret_key = get_env_first("FYERS_SECRET_KEY", "SECRET_KEY")
+
+    if fy_id and totp_key and pin and secret_key:
+        full_client_id, fresh_token = fyers_totp_auto_login(fy_id, totp_key, pin, raw_app_id, secret_key)
+        _save_cached_daily_token(today_str, full_client_id, fresh_token)
+        raw = fyersModel.FyersModel(client_id=full_client_id, token=fresh_token, is_async=False, log_path="")
+        return SafeFyersClient(raw)
+
+    raise FyersAuthError(
+        "Missing FYERS credentials: provide either FYERS_ACCESS_TOKEN OR all 5 TOTP secrets "
+        "(FYERS_APP_ID, FYERS_SECRET_KEY, FYERS_ID, FYERS_PIN, FYERS_TOTP_KEY)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -703,7 +930,6 @@ def run_0920_scan(
             }
         )
 
-    # Rank by highest RVOL, enforce max 3 slots, max 2 per sector, and 5x MIS margin cap
     eq = load_equity_state()
     scale, throttled, dd_pct = compute_sizing_scale(eq)
     avail_cap = float(eq["current_capital"])
@@ -753,13 +979,6 @@ def run_0920_scan(
 # STAGE 3: LIVE MONITOR (EXACT 09:20-09:25 SL-CANCEL + 09:25-10:30 TRIGGER)
 # ---------------------------------------------------------------------------
 def check_0920_sl_breach_live(sig: Dict[str, Any], lp: float, day_high: float) -> bool:
-    """
-    During 09:20-09:25 IST, FYERS Quotes `high_price` is the DAY'S high (which already
-    equals hi0 == sl from the 09:15 candle!). Therefore:
-      - `lp >= sl` catches a live touch, AND
-      - `day_high > hi0 + 1e-6 and day_high >= sl` catches a wick spike above 09:15 high,
-    without falsely cancelling on the 09:15 candle's own high!
-    """
     sl = float(sig["sl"])
     hi0 = float(sig["hi0"])
     if lp >= sl:
@@ -770,7 +989,6 @@ def check_0920_sl_breach_live(sig: Dict[str, Any], lp: float, day_high: float) -
 
 
 def verify_0920_candle_exact(client: SafeFyersClient, signals: List[Dict[str, Any]], today_str: str) -> None:
-    """At 09:25:03 IST, verify exact 09:20 5-min candle High >= SL (matches backtest h_a[1] >= sl_px)."""
     for s in signals:
         if s["status"] != "WATCHING":
             continue
@@ -798,7 +1016,6 @@ def monitor_signals(client: SafeFyersClient, signals: List[Dict[str, Any]], toda
         hhmm = now.strftime("%H:%M")
         hhmmss = now.strftime("%H:%M:%S")
 
-        # Once 09:25:03 passes, run exact 09:20 5-min candle SL-cancel verification once
         if (not checked_0920_exact) and hhmmss >= "09:25:03":
             verify_0920_candle_exact(client, signals, today_str)
             checked_0920_exact = True
@@ -889,45 +1106,62 @@ def sleep_until_ist(target_hhmmss: str) -> None:
 # ---------------------------------------------------------------------------
 # MAIN ENTRYPOINT
 # ---------------------------------------------------------------------------
+def _get_client_with_macro(today_str: str) -> Tuple[SafeFyersClient, Dict[str, Any]]:
+    """Builds FYERS client; if cached token fails auth, automatically retries with fresh TOTP login."""
+    client = build_fyers_client(force_fresh_login=False)
+    try:
+        macro = evaluate_nifty_macro(client, today_str)
+        return client, macro
+    except FyersAuthError:
+        log("[AUTH] Cached/static token rejected — retrying with fresh TOTP auto-login...")
+        client = build_fyers_client(force_fresh_login=True)
+        macro = evaluate_nifty_macro(client, today_str)
+        return client, macro
+
+
 def run_eod_prep() -> None:
-    client = build_fyers_client()
-    universe = load_universe()
-    tomorrow_str = (now_ist() + timedelta(days=1)).strftime("%Y-%m-%d")
-    macro = evaluate_nifty_macro(client, tomorrow_str)
-    log(f"[EOD CHECK] Regime for next session: {macro['regime']} | {macro['reason']}")
-    if not macro["allow_trade"]:
-        log("[EOD CHECK] Next session is BULL/CHOP — skipping 123-stock cache build (0 stock API calls).")
-        return
-    load_or_build_premarket_cache(client, universe, macro["as_of_date"], tomorrow_str, force_refresh=True)
-    send_telegram(
-        f"✅ <b>S1 EOD Cache Ready</b>\n"
-        f"As-of: <code>{macro['as_of_date']}</code> | Regime: <b>{macro['regime']}</b>\n"
-        f"ER10: <code>{macro['er10']}</code> | Tomorrow 09:20 scan needs ~10 API calls only."
-    )
+    try:
+        tomorrow_str = (now_ist() + timedelta(days=1)).strftime("%Y-%m-%d")
+        client, macro = _get_client_with_macro(tomorrow_str)
+        universe = load_universe()
+        log(f"[EOD CHECK] Regime for next session: {macro['regime']} | {macro['reason']}")
+        if not macro["allow_trade"]:
+            log("[EOD CHECK] Next session is BULL/CHOP — skipping 123-stock cache build (0 stock API calls).")
+            return
+        load_or_build_premarket_cache(client, universe, macro["as_of_date"], tomorrow_str, force_refresh=True)
+        send_telegram(
+            f"✅ <b>S1 EOD Cache Ready</b>\n"
+            f"As-of: <code>{macro['as_of_date']}</code> | Regime: <b>{macro['regime']}</b>\n"
+            f"ER10: <code>{macro['er10']}</code> | Tomorrow 09:20 scan needs ~10 API calls only."
+        )
+    except FyersAuthError as exc:
+        log(f"[AUTH ERROR] {exc}")
+        send_telegram(f"🔑 <b>FYERS TOTP Auto-Login Failed (EOD Prep)</b>\n<code>{exc}</code>")
+        sys.exit(1)
+    except FyersRateLimitError as exc:
+        log(f"[RATE LIMIT ABORT] {exc}")
+        send_telegram(f"🛑 <b>FYERS -429 Rate Limit Guard Aborted (EOD)</b>\n<code>{exc}</code>")
+        sys.exit(1)
 
 
 def run_live_morning(skip_wait: bool = False, force_rerun: bool = False) -> None:
     now = now_ist()
     today_str = now.strftime("%Y-%m-%d")
     mode_lbl = "PAPER (DRY_RUN=1)" if (DRY_RUN or not ENABLE_LIVE_ORDERS) else "LIVE EXECUTION"
-    log(f"=== S1_C1_WHIPSAW_ER20 v2 | {today_str} | {mode_lbl} | RiskMult={RISK_MULT}x ===")
+    log(f"=== S1_C1_WHIPSAW_ER20 v3 | {today_str} | {mode_lbl} | RiskMult={RISK_MULT}x ===")
 
-    # Guard 1: Prevent duplicate run on same day (e.g. cron-job.org + GitHub schedule overlap)
     if (not force_rerun) and already_ran_today(today_str):
         log(f"[SKIP] Already ran live scan for {today_str}. Use --force-rerun to override.")
         return
 
-    # Guard 2: Prevent late queued runs after 10:30 IST from burning API calls
     if (not skip_wait) and now.strftime("%H:%M") >= "10:30":
         log("[SKIP] Current time >= 10:30 IST — morning entry window already closed.")
         return
 
     try:
-        client = build_fyers_client()
+        # Stage 1: Auth (TOTP auto-login) + Macro Gate (1 API call)
+        client, macro = _get_client_with_macro(today_str)
         universe = load_universe()
-
-        # Stage 1: Macro Gate (1 API call)
-        macro = evaluate_nifty_macro(client, today_str)
         log(f"[MACRO] {macro['regime']} | {macro['reason']} | as_of={macro['as_of_date']}")
 
         if not macro["allow_trade"]:
@@ -996,7 +1230,7 @@ def run_live_morning(skip_wait: bool = False, force_rerun: bool = False) -> None
 
     except FyersAuthError as exc:
         log(f"[AUTH ERROR] {exc}")
-        send_telegram(f"🔑 <b>FYERS Token Expired / Invalid</b>\nUpdate <code>FYERS_ACCESS_TOKEN</code> secret before 08:50 IST.\n<code>{exc}</code>")
+        send_telegram(f"🔑 <b>FYERS TOTP Auto-Login Failed</b>\nCheck FYERS secrets / PIN / TOTP key.\n<code>{exc}</code>")
         sys.exit(1)
     except FyersRateLimitError as exc:
         log(f"[RATE LIMIT ABORT] {exc}")
@@ -1005,12 +1239,48 @@ def run_live_morning(skip_wait: bool = False, force_rerun: bool = False) -> None
 
 
 # ---------------------------------------------------------------------------
-# OFFLINE SELF-TEST (MOCK FYERS API — ZERO REAL CALLS)
+# OFFLINE SELF-TEST (MOCK FYERS API + MOCK TOTP AUTO-LOGIN — ZERO REAL CALLS)
 # ---------------------------------------------------------------------------
 def run_selftest() -> None:
     import tempfile
 
-    log("=== RUNNING OFFLINE MOCK SELF-TEST (v2) ===")
+    log("=== RUNNING OFFLINE MOCK SELF-TEST (v3) ===")
+
+    # Test 0: RFC 6238 TOTP vector verification ("12345678901234567890" -> GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+    b32_rfc = base64.b32encode(b"12345678901234567890").decode("utf-8")
+    assert generate_totp(b32_rfc, for_time=59, digits=6) == "287082"
+    assert generate_totp(b32_rfc, for_time=1111111109, digits=6) == "081804"
+
+    # Mock 5-step FYERS TOTP auto-login with redirect_uri retry
+    class MockResp:
+        def __init__(self, payload: Dict[str, Any]):
+            self._p = payload
+        def json(self) -> Dict[str, Any]:
+            return self._p
+
+    class MockSession:
+        def __init__(self):
+            self.headers: Dict[str, str] = {}
+        def post(self, url: str, json: Dict[str, Any] = None, headers: Dict[str, str] = None, timeout: int = 20):
+            if "send_login_otp_v2" in url:
+                return MockResp({"s": "ok", "request_key": "rk_1"})
+            if "verify_otp" in url:
+                assert len(json["otp"]) == 6
+                return MockResp({"s": "ok", "request_key": "rk_2"})
+            if "verify_pin_v2" in url:
+                return MockResp({"s": "ok", "data": {"access_token": "trade_tok_xyz"}})
+            if "/api/v3/token" in url:
+                if json["redirect_uri"] == "https://127.0.0.1/":
+                    return MockResp({"s": "ok", "Url": "https://127.0.0.1/?s=ok&auth_code=AUTH_CODE_999"})
+                return MockResp({"s": "error", "code": -400, "message": "redirect_uri mismatch"})
+            if "validate-authcode" in url:
+                assert json["code"] == "AUTH_CODE_999"
+                return MockResp({"s": "ok", "access_token": "FINAL_FYERS_JWT_TOKEN"})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    cid, tok = fyers_totp_auto_login("XY12345", b32_rfc, "1234", "APP12345-100", "SECKEY", session=MockSession())
+    assert cid == "APP12345-100" and tok == "FINAL_FYERS_JWT_TOKEN"
+    log("[PASS 1/6] RFC 6238 TOTP + 5-step FYERS v3 Auto-Login + redirect_uri retry verified.")
 
     class MockFyers:
         def __init__(self, bear_mode: bool = True):
@@ -1043,7 +1313,6 @@ def run_selftest() -> None:
             if res == "5" and data["range_from"] == data["range_to"]:
                 ts915 = int(d_to.replace(hour=9, minute=15).timestamp())
                 ts920 = int(d_to.replace(hour=9, minute=20).timestamp())
-                # TCS stays below SL in 09:20 bar; INFY breaches SL in 09:20 bar
                 hi920 = 989.0 if "INFY" in sym else 982.0
                 return {
                     "s": "ok",
@@ -1081,7 +1350,7 @@ def run_selftest() -> None:
                 ],
             }
 
-    global STATE_DIR, CACHE_FILE, EQUITY_FILE, SIGNALS_FILE, LAST_RUN_FILE
+    global STATE_DIR, CACHE_FILE, EQUITY_FILE, SIGNALS_FILE, LAST_RUN_FILE, TOKEN_CACHE_FILE
     orig_state = STATE_DIR
     with tempfile.TemporaryDirectory() as td:
         STATE_DIR = Path(td)
@@ -1089,14 +1358,15 @@ def run_selftest() -> None:
         EQUITY_FILE = STATE_DIR / "equity_state.json"
         SIGNALS_FILE = STATE_DIR / "today_signals.json"
         LAST_RUN_FILE = STATE_DIR / "last_run.json"
+        TOKEN_CACHE_FILE = STATE_DIR / "fyers_token_cache.json"
 
-        # 1. BULL gate
+        # 2. BULL gate
         c_bull = SafeFyersClient(MockFyers(bear_mode=False), max_per_min=1000, min_gap_sec=0.0)
         m_bull = evaluate_nifty_macro(c_bull, "2026-12-22")
         assert not m_bull["allow_trade"] and c_bull.call_count == 1
-        log(f"[PASS 1/5] BULL gate blocked with 1 API call ({m_bull['regime']}).")
+        log(f"[PASS 2/6] BULL gate blocked with 1 API call ({m_bull['regime']}).")
 
-        # 2. BEAR cache build + cache hit
+        # 3. BEAR cache build + cache hit
         c_bear = SafeFyersClient(MockFyers(bear_mode=True), max_per_min=1000, min_gap_sec=0.0)
         m_bear = evaluate_nifty_macro(c_bear, "2026-12-22")
         assert m_bear["allow_trade"]
@@ -1107,36 +1377,36 @@ def run_selftest() -> None:
         calls_before = c_bear.call_count
         bases2 = load_or_build_premarket_cache(c_bear, mini_univ, m_bear["as_of_date"], "2026-12-22")
         assert len(bases) == len(mini_univ) and c_bear.call_count == calls_before
-        log("[PASS 2/5] Cache build + Cache hit (0 API calls) verified.")
+        log("[PASS 3/6] Cache build + Cache hit (0 API calls) verified.")
 
-        # 3. 09:20 scan + sizing
+        # 4. 09:20 scan + sizing
         m_bear["pc"] = 22450.0
         blk, sigs, meta = run_0920_scan(c_bear, m_bear, bases2, "2026-12-22")
         assert blk is None and len(sigs) == 2
-        log(f"[PASS 3/5] 09:20 Scan produced {len(sigs)} signals: {[(s['sym'], s['trig'], s['sl'], s['qty']) for s in sigs]}")
+        log(f"[PASS 4/6] 09:20 Scan produced {len(sigs)} signals: {[(s['sym'], s['trig'], s['sl'], s['qty']) for s in sigs]}")
 
-        # 4. Verify 09:20-09:25 SL-Cancel fix (day_high == hi0 == sl MUST NOT falsely cancel!)
+        # 5. Exact 09:20-09:25 SL-Cancel guard
         s_tcs = sigs[0]
-        assert not check_0920_sl_breach_live(s_tcs, lp=975.0, day_high=988.0), "False cancel on 09:15 high!"
-        assert check_0920_sl_breach_live(s_tcs, lp=988.0, day_high=988.0), "Failed to cancel on live LTP >= SL!"
-        assert check_0920_sl_breach_live(s_tcs, lp=980.0, day_high=988.10), "Failed to cancel on new high > hi0!"
+        assert not check_0920_sl_breach_live(s_tcs, lp=975.0, day_high=988.0)
+        assert check_0920_sl_breach_live(s_tcs, lp=988.0, day_high=988.0)
+        assert check_0920_sl_breach_live(s_tcs, lp=980.0, day_high=988.10)
         verify_0920_candle_exact(c_bear, sigs, "2026-12-22")
         st_map = {s["sym"]: s["status"] for s in sigs}
-        assert st_map["TCS"] == "WATCHING" and st_map["INFY"] == "CANCELLED_SL_0920", f"Unexpected statuses: {st_map}"
-        log(f"[PASS 4/5] 09:20-09:25 SL-Cancel exact guard verified: {st_map}")
+        assert st_map["TCS"] == "WATCHING" and st_map["INFY"] == "CANCELLED_SL_0920"
+        log(f"[PASS 5/6] 09:20-09:25 SL-Cancel exact guard verified: {st_map}")
 
-        # 5. Duplicate-run guard
+        # 6. Duplicate-run guard
         assert not already_ran_today("2026-12-22")
         mark_ran_today("2026-12-22", "SIGNALS_2")
         assert already_ran_today("2026-12-22")
-        log("[PASS 5/5] Duplicate-run guard verified.")
+        log("[PASS 6/6] Duplicate-run guard verified.")
 
     STATE_DIR = orig_state
-    log("=== ALL 5 SELF-TESTS PASSED ===")
+    log("=== ALL 6 SELF-TESTS PASSED ===")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="S1_C1_WHIPSAW_ER20 FYERS v3 Scanner (v2)")
+    parser = argparse.ArgumentParser(description="S1_C1_WHIPSAW_ER20 FYERS v3 Scanner (v3 with TOTP Auto-Login)")
     parser.add_argument("--mode", choices=["live", "eod_prep", "selftest"], default="live")
     parser.add_argument("--skip-wait", action="store_true", help="Do not wait for 09:20:03 IST")
     parser.add_argument("--force-rerun", action="store_true", help="Ignore same-day duplicate guard")
