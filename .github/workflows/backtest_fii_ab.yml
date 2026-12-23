@@ -21,23 +21,28 @@ jobs:
       - name: Install Dependencies
         run: pip install --no-cache-dir -r requirements.txt
 
-      - name: Restore 3Y Daily Cache (0 FYERS API Calls)
-        uses: actions/cache/restore@v4
+      - name: Restore & Save 3Y Daily Cache
+        uses: actions/cache@v4
         with:
           path: bt_daily_cache
-          key: all-weather-daily-v1-
+          key: all-weather-daily-v1-${{ github.run_id }}
           restore-keys: |
             all-weather-daily-v1-
 
-      - name: Run FII Participant OI A/B Audit
+      - name: Run FII Participant OI & Gold Audit
         env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
           START_CAPITAL: "27000"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 -u backtest_fii_ab.py
 
-      - name: Upload FII A/B Report
+      - name: Upload Audit Report
         uses: actions/upload-artifact@v4
         with:
           name: fii-ab-audit-report
-          path: bt_reports/fii_ab_audit.txt
+          path: bt_reports/
