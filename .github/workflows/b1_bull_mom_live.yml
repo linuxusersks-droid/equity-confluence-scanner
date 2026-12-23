@@ -1,4 +1,4 @@
-name: Engine #2 — B1 Bull Momentum + Gold Live Scanner (Manual Alerts)
+name: "Engine 2 B1 Bull Momentum + Gold Live Scanner"
 
 on:
   schedule:
