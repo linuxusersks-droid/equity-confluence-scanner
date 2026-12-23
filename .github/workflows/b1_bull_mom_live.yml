@@ -1,9 +1,9 @@
 name: "Engine 2 B1 Bull Momentum + Gold Live Scanner"
 
 on:
-  schedule:
+    # schedule:
     # 09:35 UTC = 15:05 IST (Mon-Fri, 25 mins before NSE 15:30 close)
-    - cron: "35 9 * * 1-5"
+    # - cron: "35 9 * * 1-5"
   workflow_dispatch:
     inputs:
       mode:
