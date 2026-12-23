@@ -1,0 +1,68 @@
+name: All-Weather Phase 1B Tournament (5m Intraday MIS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      years_5m:
+        description: "Years of 5m history to fetch/test (default 2.0Y; fits 1 run)"
+        required: false
+        default: "2.0"
+        type: string
+      refresh_data:
+        description: "Force re-fetch 5m data from FYERS (default uses cache)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run-phase1b-5m:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore 5m Intraday Cache
+        uses: actions/cache@v4
+        with:
+          path: bt_5m_cache
+          key: all-weather-5m-v1-${{ inputs.years_5m || '2.0' }}-${{ github.run_id }}
+          restore-keys: |
+            all-weather-5m-v1-${{ inputs.years_5m || '2.0' }}-
+            all-weather-5m-v1-
+
+      - name: Run Phase 1B 5m MIS Tournament
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          START_CAPITAL: "27000"
+          YEARS_5M: ${{ inputs.years_5m || '2.0' }}
+          DATA_API_MAX_PER_MIN: "52"
+          FETCH_TIME_BUDGET_MIN: "42"
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.refresh_data }}" = "true" ]; then EXTRA="--refresh-data"; fi
+          python3 -u backtest_phase1b_5m.py ${EXTRA}
+
+      - name: Upload Phase 1B Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-weather-phase1b-5m-report
+          path: bt_reports/
+          if-no-files-found: ignore
