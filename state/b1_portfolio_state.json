@@ -1,0 +1,13 @@
+{
+  "version": "B1_M4_P3_v1",
+  "execution_mode": "MANUAL_ALERTS_ONLY",
+  "start_capital": 27000.0,
+  "cash": 27000.0,
+  "positions": {},
+  "gold_pos": null,
+  "sl_cooldowns": {},
+  "last_rebalance_month": "",
+  "last_regime": "",
+  "last_scan_date": "",
+  "updated_at_ist": ""
+}
