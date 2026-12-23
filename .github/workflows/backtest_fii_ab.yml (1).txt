@@ -1,0 +1,43 @@
+name: Track 3B — FII Participant OI & M4 Hygiene A/B Audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-fii-ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore 3Y Daily Cache (0 FYERS API Calls)
+        uses: actions/cache/restore@v4
+        with:
+          path: bt_daily_cache
+          key: all-weather-daily-v1-
+          restore-keys: |
+            all-weather-daily-v1-
+
+      - name: Run FII Participant OI A/B Audit
+        env:
+          START_CAPITAL: "27000"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 -u backtest_fii_ab.py
+
+      - name: Upload FII A/B Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: fii-ab-audit-report
+          path: bt_reports/fii_ab_audit.txt
