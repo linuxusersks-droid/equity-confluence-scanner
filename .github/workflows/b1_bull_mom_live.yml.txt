@@ -1,0 +1,119 @@
+name: Engine #2 — B1 Bull Momentum + Gold Live Scanner (Manual Alerts)
+
+on:
+  schedule:
+    # 09:35 UTC = 15:05 IST (Mon-Fri, 25 mins before NSE 15:30 close)
+    - cron: "35 9 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Action mode"
+        required: true
+        default: "scan"
+        type: choice
+        options:
+          - scan
+          - dry_run
+          - force_rebalance
+          - record_buy
+          - record_sell
+          - set_cash
+          - reset_state
+      symbol:
+        description: "Symbol for record_buy / record_sell (e.g. TRENT or GOLDBEES)"
+        required: false
+        default: ""
+        type: string
+      qty:
+        description: "Quantity for record_buy (e.g. 10)"
+        required: false
+        default: ""
+        type: string
+      price:
+        description: "Fill price for record_buy / record_sell, OR amount for set_cash"
+        required: false
+        default: ""
+        type: string
+      reason:
+        description: "Exit reason for record_sell (STOP_LOSS, RANK_OR_MA, BEAR_HANDOFF, MANUAL)"
+        required: false
+        default: "MANUAL"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  b1-live-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore & Save 3Y Daily Cache
+        uses: actions/cache@v4
+        with:
+          path: bt_daily_cache
+          key: all-weather-daily-v1-${{ github.run_id }}
+          restore-keys: |
+            all-weather-daily-v1-
+
+      - name: Run B1 Live Scanner / State Action
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          START_CAPITAL: "27000"
+          DATA_API_MAX_PER_MIN: "48"
+        run: |
+          MODE="${{ inputs.mode || 'scan' }}"
+          if [ "$MODE" = "scan" ]; then
+            python3 -u b1_bull_mom_live.py
+          elif [ "$MODE" = "dry_run" ]; then
+            python3 -u b1_bull_mom_live.py --dry-run
+          elif [ "$MODE" = "force_rebalance" ]; then
+            python3 -u b1_bull_mom_live.py --force-rebalance
+          elif [ "$MODE" = "record_buy" ]; then
+            python3 -u b1_bull_mom_live.py --record-buy "${{ inputs.symbol }}" "${{ inputs.qty }}" "${{ inputs.price }}"
+          elif [ "$MODE" = "record_sell" ]; then
+            python3 -u b1_bull_mom_live.py --record-sell "${{ inputs.symbol }}" "${{ inputs.price }}" --reason "${{ inputs.reason || 'MANUAL' }}"
+          elif [ "$MODE" = "set_cash" ]; then
+            python3 -u b1_bull_mom_live.py --set-cash "${{ inputs.price }}"
+          elif [ "$MODE" = "reset_state" ]; then
+            python3 -u b1_bull_mom_live.py --reset-state
+          fi
+
+      - name: Commit Updated State & Trade Log
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/b1_portfolio_state.json state/b1_trade_log.csv state/fii_oi_3y.csv 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update B1 live state (${{ inputs.mode || 'daily-scan' }})"
+            git push
+          else
+            echo "No state changes to commit."
+          fi
+
+      - name: Upload Daily Scan Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b1-live-scan-report
+          path: bt_reports/
+          if-no-files-found: ignore
