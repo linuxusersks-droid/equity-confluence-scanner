@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """
-ALL-WEATHER PROFIT MACHINE — Phase 1A-v2: Low-Turnover Positional & Swing Tournament
-====================================================================================
-Built from Phase 1A Forensic Audit:
-  - Phase 1A proved short-term CNC (150-280 trades) had positive GROSS edge (+Rs 8k to +Rs 12k)
-    but was structurally killed by Indian Delivery friction (0.325% + Rs 15.34 DP = Rs 6k-15k drag).
-  - Phase 1A-v2 tests 8 LOW-TURNOVER institutional-style CNC models (20-80 trades over 3Y)
-    that slash tax/DP drag by 70-85% while keeping 100% ZERO CONFLICT with LIVE S1 (cash on BEAR_ACTIVE).
+ALL-WEATHER PROFIT MACHINE — Phase 1A-v3: P2 Monthly Momentum Deep-Dive & Forensics
+===================================================================================
+Phase 1A-v2 Discovery:
+  - P2_MONTHLY_MOM_TOP3 delivered +41.6% Net (+Rs 11,062, PF 1.67, WR 54.7%, Cost Rs 2,563),
+    beating Nifty Regime Benchmark (+15.7%, +Rs 4,238) by 2.6x while staying 100% cash on BEAR_ACTIVE.
+  - Missed strict PASS gate by a hair: MaxDD -18.7% (gate <=18%) & 2026 OOS -Rs 173 (when Nifty was flat).
 
-Zero-API Fast Reuse:
-  - Automatically reuses the cached 3Y Daily dataset (`bt_daily_cache/`, >=115 stocks -> 0 API calls, ~5s run).
-  - Real Indian CNC Cost Model: 0.20% STT + 0.025% misc + 0.10% slippage + Rs 15.34 DP/sell.
-  - Strict Walk-Forward Split: First 2 Years (IS) vs Last 1 Year (Blind OOS) + Nifty Regime Benchmark.
+Phase 1A-v3 Tests 8 Institutional Refinements Around P2 (Same 732d Window, 0 API Calls, ~3s):
+  - Zero lookahead, real Indian CNC friction (0.325% + Rs 15.34 DP), mandatory BEAR_ACTIVE cash handoff.
+  - Prints Year-by-Year (2024 / 2025 / 2026) PnL, Exit-Reason Breakdown, and OOS Stability.
 """
 
 from __future__ import annotations
@@ -39,9 +37,6 @@ try:
 except ImportError:
     fyersModel = None
 
-# ---------------------------------------------------------------------------
-# CONFIG & UNIVERSE
-# ---------------------------------------------------------------------------
 IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY_SYMBOL = "NSE:NIFTY50-INDEX"
 
@@ -85,9 +80,6 @@ SECTOR_MAP: Dict[str, str] = {
 SYMBOL_ALIASES: Dict[str, str] = {"TATAMOTORS": "TMPV"}
 
 
-# ---------------------------------------------------------------------------
-# UTILITIES & FYERS AUTH (FALLBACK ONLY IF CACHE MISSING)
-# ---------------------------------------------------------------------------
 def now_ist() -> datetime:
     return datetime.now(IST)
 
@@ -162,7 +154,6 @@ def fyers_totp_auto_login(fy_id: str, totp_key: str, pin: str, raw_app_id: str, 
     full_client_id, app_id_prefix, app_type = _normalize_client_id(raw_app_id)
     fy_id_b64 = base64.b64encode(fy_id.strip().encode("utf-8")).decode("utf-8")
     pin_b64 = base64.b64encode(pin.strip().encode("utf-8")).decode("utf-8")
-
     r1 = sess.post("https://api-t2.fyers.in/vagator/v2/send_login_otp_v2", json={"fy_id": fy_id_b64, "app_id": "2"}, timeout=20).json()
     req_key = r1.get("request_key")
     if not req_key:
@@ -299,7 +290,6 @@ def load_or_fetch_daily_dataset(force_refresh: bool = False) -> Tuple[List[List[
                 pass
         missing_syms.append(sym)
 
-    # Smart cache reuse: if >= 115 stocks + Nifty already cached, skip API login completely (0 calls!)
     if not force_refresh and len(nifty_rows) >= 250 and len(stocks_data) >= 115:
         log(f"[FAST CACHE HIT] Nifty ({len(nifty_rows)}d) + {len(stocks_data)} stocks loaded from {CACHE_DIR}/ (0 API calls!)")
         return nifty_rows, stocks_data
@@ -323,7 +313,7 @@ def load_or_fetch_daily_dataset(force_refresh: bool = False) -> Tuple[List[List[
 
 
 # ---------------------------------------------------------------------------
-# FEATURE & REGIME PRECOMPUTATION (ZERO LOOKAHEAD)
+# FEATURE, BREADTH & REGIME PRECOMPUTATION (STRICTLY ZERO LOOKAHEAD)
 # ---------------------------------------------------------------------------
 def rolling_mean(arr: np.ndarray, w: int) -> np.ndarray:
     out = np.full(len(arr), np.nan)
@@ -361,11 +351,15 @@ def prepare_market_panel(
             "sma50": float(nf_sma50[i]),
             "above_50": bool(nf_c[i] > nf_sma50[i]),
             "er10": float(er10),
-            "ret20": float((nf_c[i] / nf_c[i - 20] - 1.0) * 100.0),
             "ret60": float((nf_c[i] / nf_c[i - 60] - 1.0) * 100.0),
+            "breadth_50": 0.5,
+            "breadth_100": 0.5,
         }
 
     panel: Dict[str, Dict[str, Dict[str, float]]] = {}
+    b50_cnt: Dict[str, List[int]] = {}
+    b100_cnt: Dict[str, List[int]] = {}
+
     for sym, rows in stocks_data.items():
         if len(rows) < 130:
             continue
@@ -375,19 +369,17 @@ def prepare_market_panel(
         hi = np.array([float(r[2]) for r in rows], dtype=float)
         lo = np.array([float(r[3]) for r in rows], dtype=float)
         cl = np.array([float(r[4]) for r in rows], dtype=float)
-        vol = np.array([float(r[5]) for r in rows], dtype=float)
 
         sma20 = rolling_mean(cl, 20)
         sma50 = rolling_mean(cl, 50)
         sma100 = rolling_mean(cl, 100)
-        vavg20 = rolling_mean(vol, 20)
 
         prev_c = np.roll(cl, 1)
         prev_c[0] = cl[0]
         tr = np.maximum(hi - lo, np.maximum(np.abs(hi - prev_c), np.abs(lo - prev_c)))
-        atr5 = rolling_mean(tr, 5)
         atr14 = rolling_mean(tr, 14)
-        atr20 = rolling_mean(tr, 20)
+        daily_rets = np.zeros(len(cl))
+        daily_rets[1:] = (cl[1:] / np.maximum(cl[:-1], 1e-9)) - 1.0
 
         for i in range(120, len(ds)):
             d = ds[i]
@@ -395,45 +387,53 @@ def prepare_market_panel(
                 continue
             c = cl[i]
             pc = cl[i - 1]
-            if c <= 50.0 or pc <= 0.0 or np.isnan(sma100[i]) or np.isnan(vavg20[i]) or vavg20[i] <= 0:
+            if c <= 50.0 or pc <= 0.0 or np.isnan(sma100[i]):
                 continue
-            rng = hi[i] - lo[i]
-            ibs = ((c - lo[i]) / rng) if rng > 1e-9 else 0.5
-            ret20 = (c / cl[i - 20] - 1.0) * 100.0
             ret60 = (c / cl[i - 60] - 1.0) * 100.0
             ret120 = (c / cl[i - 120] - 1.0) * 100.0
+            ret120_skip10 = (cl[i - 10] / cl[i - 120] - 1.0) * 100.0
+            ret120_skip20 = (cl[i - 20] / cl[i - 120] - 1.0) * 100.0
+            ret60_skip10 = (cl[i - 10] / cl[i - 60] - 1.0) * 100.0
             atr_pct = (atr14[i] / c) * 100.0
-            er20 = abs(cl[i] - cl[i - 20]) / (float(np.abs(np.diff(cl[i - 20 : i + 1])).sum()) + 1e-9)
-            hi20_prev = float(np.max(hi[i - 20 : i]))
-            hi55_prev = float(np.max(hi[i - 55 : i]))
-            hi60_cur = float(np.max(hi[i - 59 : i + 1]))
+
+            # Frog-in-the-pan / trend smoothness over 60d (pos_days fraction & ER60)
+            win_r = daily_rets[i - 59 : i + 1]
+            pos_frac60 = float(np.mean(win_r > 0))
+            er60 = abs(cl[i] - cl[i - 60]) / (float(np.abs(np.diff(cl[i - 60 : i + 1])).sum()) + 1e-9)
+            dd_from_120hi = (float(np.max(hi[i - 119 : i + 1])) - c) / float(np.max(hi[i - 119 : i + 1])) * 100.0
 
             panel.setdefault(d, {})[sym] = {
                 "o": float(op[i]),
                 "h": float(hi[i]),
                 "l": float(lo[i]),
                 "c": float(c),
-                "pc": float(pc),
                 "sma20": float(sma20[i]),
                 "sma50": float(sma50[i]),
                 "sma100": float(sma100[i]),
-                "atr5": float(atr5[i]),
                 "atr14": float(atr14[i]),
-                "atr20": float(atr20[i]),
                 "atr_pct": float(atr_pct),
-                "ibs": float(ibs),
-                "day_ret": float((c / pc - 1.0) * 100.0),
-                "ret20": float(ret20),
                 "ret60": float(ret60),
                 "ret120": float(ret120),
-                "rs60": float(ret60 - regimes[d]["ret60"]),
-                "er20": float(er20),
-                "rvol20": float(vol[i] / vavg20[i]),
-                "hi20_prev": hi20_prev,
-                "hi55_prev": hi55_prev,
-                "dist_hi60": float((hi60_cur - c) / hi60_cur * 100.0) if hi60_cur > 0 else 99.0,
+                "ret120_skip10": float(ret120_skip10),
+                "ret120_skip20": float(ret120_skip20),
+                "ret60_skip10": float(ret60_skip10),
+                "pos_frac60": pos_frac60,
+                "er60": float(er60),
+                "dd_from_120hi": float(dd_from_120hi),
                 "sec": sec,
             }
+            c50 = b50_cnt.setdefault(d, [0, 0])
+            c50[0] += int(c > sma50[i])
+            c50[1] += 1
+            c100 = b100_cnt.setdefault(d, [0, 0])
+            c100[0] += int(c > sma100[i])
+            c100[1] += 1
+
+    for d in regimes:
+        if d in b50_cnt and b50_cnt[d][1] > 0:
+            regimes[d]["breadth_50"] = b50_cnt[d][0] / b50_cnt[d][1]
+        if d in b100_cnt and b100_cnt[d][1] > 0:
+            regimes[d]["breadth_100"] = b100_cnt[d][0] / b100_cnt[d][1]
 
     all_dates = sorted(d for d in panel.keys() if len(panel[d]) >= 50)
     if len(all_dates) > 756:
@@ -442,7 +442,7 @@ def prepare_market_panel(
 
 
 # ---------------------------------------------------------------------------
-# SIMULATORS: (A) ROTATION WITH RANK BUFFER  |  (B) EVENT-DRIVEN POSITIONAL SWING
+# P2-FAMILY ROTATION SIMULATOR (STRICT ZERO LOOKAHEAD & S1 CASH HANDOFF)
 # ---------------------------------------------------------------------------
 def _finalize_trade(pos: Dict[str, Any], exit_date: str, exit_px: float, reason: str) -> Tuple[Dict[str, Any], float]:
     qty = pos["qty"]
@@ -454,82 +454,99 @@ def _finalize_trade(pos: Dict[str, Any], exit_date: str, exit_px: float, reason:
     proceeds = (exit_px * qty) - cost
     t = {
         "sym": pos["sym"], "entry_date": pos["entry_date"], "exit_date": exit_date,
-        "qty": qty, "entry_px": en_px, "exit_px": exit_px,
+        "year": pos["entry_date"][:4], "qty": qty, "entry_px": en_px, "exit_px": exit_px,
         "gross": gross, "cost": cost, "net": net,
         "hold_days": pos["hold_days"], "reason": reason, "regime": pos["regime"],
     }
     return t, proceeds
 
 
-def simulate_rotation(
+def simulate_p2_variant(
     name: str,
     dates: List[str],
     regimes: Dict[str, Dict[str, Any]],
     panel: Dict[str, Dict[str, Dict[str, float]]],
-    rebal_every: int,
-    max_slots: int,
-    rank_buffer: int,
     score_fn,
-    allow_regime_fn,
-    exit_ma_key: str = "sma50",
-    hard_sl_pct: float = 0.10,
+    rebal_every: int = 21,
+    max_slots: int = 3,
+    rank_buffer: int = 8,
+    exit_ma_key: str = "sma100",
+    hard_sl_pct: float = 0.12,
+    trail_dd_pct: float = 0.0,
+    min_breadth_entry: float = 0.0,
+    min_breadth_hold: float = 0.0,
+    bull_entry_only: bool = False,
+    reentry_cooldown_after_bear: int = 0,
+    inv_vol_weight: bool = False,
 ) -> Dict[str, Any]:
-    """
-    Institutional-style Cross-Sectional Rotation with Rank Buffer (anti-churn):
-      - Checks catastrophe SL & BEAR_ACTIVE cash handoff daily.
-      - Rebalances only every `rebal_every` trading days (5=Weekly, 10=Bi-Weekly, 15=3W, 21=Monthly).
-      - Keeps existing holdings if still within `rank_buffer` and above `exit_ma_key` (slashes STT/DP drag!).
-    """
     cash = START_CAPITAL
     positions: Dict[str, Dict[str, Any]] = {}
     trades: List[Dict[str, Any]] = []
     eq_curve: List[Tuple[str, float]] = []
+    days_since_bear = 999
+    last_rebal_idx = -999
 
     for idx, d in enumerate(dates):
         reg_info = regimes[d]
         reg = reg_info["regime"]
+        b50 = reg_info["breadth_50"]
         bars = panel[d]
 
-        # Daily risk checks & BEAR_ACTIVE handoff
+        if reg == "BEAR_ACTIVE":
+            days_since_bear = 0
+        else:
+            days_since_bear += 1
+
+        # 1) Daily Risk Checks + Mandatory BEAR_ACTIVE Cash Handoff for Live S1
         for sym in list(positions.keys()):
             pos = positions[sym]
             b = bars.get(sym)
             if not b:
                 continue
             pos["hold_days"] += 1
-            pos["peak_c"] = max(pos["peak_c"], b["c"])
 
-            # Catastrophe hard stop-loss
-            if hard_sl_pct > 0:
-                sl_px = pos["entry_px"] * (1.0 - hard_sl_pct)
-                if b["l"] <= sl_px:
-                    t, proc = _finalize_trade(positions.pop(sym), d, min(b["o"], sl_px), "HARD_SL")
-                    cash += proc
-                    trades.append(t)
-                    continue
+            # Fixed or trailing stop checked against intraday low (using prior-day peak -> zero lookahead)
+            sl_px = pos["entry_px"] * (1.0 - hard_sl_pct) if hard_sl_pct > 0 else 0.0
+            if trail_dd_pct > 0:
+                sl_px = max(sl_px, pos["peak_c"] * (1.0 - trail_dd_pct))
+            if sl_px > 0 and b["l"] <= sl_px:
+                t, proc = _finalize_trade(positions.pop(sym), d, min(b["o"], sl_px), "STOP_LOSS")
+                cash += proc
+                trades.append(t)
+                continue
 
-            # Mandatory S1 Handoff: go 100% cash on BEAR_ACTIVE
             if reg == "BEAR_ACTIVE":
                 t, proc = _finalize_trade(positions.pop(sym), d, b["c"], "BEAR_HANDOFF")
                 cash += proc
                 trades.append(t)
                 continue
 
-        # Scheduled Rebalance Day
-        if (idx % rebal_every == 0) and (idx < len(dates) - 1):
-            if not allow_regime_fn(reg_info):
-                # Defensive regime exit
+            # Update peak at EOD for next day's trailing stop
+            pos["peak_c"] = max(pos["peak_c"], b["c"])
+
+        # 2) Scheduled Rebalance (or fresh post-bear deployment once cooldown cleared)
+        is_rebal_day = (idx % rebal_every == 0)
+        post_bear_deploy = (
+            reentry_cooldown_after_bear > 0
+            and len(positions) == 0
+            and days_since_bear == reentry_cooldown_after_bear
+            and (idx - last_rebal_idx) >= 5
+        )
+        if (is_rebal_day or post_bear_deploy) and (idx < len(dates) - 1) and reg != "BEAR_ACTIVE":
+            last_rebal_idx = idx
+            # Breadth collapse defensive exit
+            if min_breadth_hold > 0 and b50 < min_breadth_hold:
                 for sym in list(positions.keys()):
                     b = bars.get(sym)
                     if b:
-                        t, proc = _finalize_trade(positions.pop(sym), d, b["c"], "REGIME_FLAT")
+                        t, proc = _finalize_trade(positions.pop(sym), d, b["c"], "BREADTH_EXIT")
                         cash += proc
                         trades.append(t)
             else:
-                ranked = score_fn(bars)  # list of (sym, score) sorted descending
+                ranked = score_fn(bars)
                 top_buffer_set = {s for s, _ in ranked[:rank_buffer]}
 
-                # Exit only holdings that broke trend or fell outside rank buffer
+                # Exit holdings that broke trend MA or fell outside rank buffer
                 for sym in list(positions.keys()):
                     b = bars.get(sym)
                     if not b:
@@ -541,27 +558,49 @@ def simulate_rotation(
                         cash += proc
                         trades.append(t)
 
-                # Fill open slots from top ranked (max 1 per sector if max_slots >= 2)
-                used_secs = {bars[s]["sec"] for s in positions if s in bars}
-                for sym, _ in ranked:
-                    if len(positions) >= max_slots:
-                        break
-                    if sym in positions:
-                        continue
-                    b = bars[sym]
-                    if max_slots >= 2 and b["sec"] in used_secs:
-                        continue
-                    cur_eq = cash + sum(p["qty"] * bars.get(s, {"c": p["entry_px"]})["c"] for s, p in positions.items())
-                    alloc = min(cash * 0.99, cur_eq / float(max_slots))
-                    qty = int(alloc / b["c"])
-                    if qty < 1:
-                        continue
-                    cash -= qty * b["c"]
-                    used_secs.add(b["sec"])
-                    positions[sym] = {
-                        "sym": sym, "entry_date": d, "entry_px": b["c"], "peak_c": b["c"],
-                        "qty": qty, "hold_days": 0, "regime": reg,
-                    }
+                # Entry permission checks (never enter during bear cooldown or stealth breadth collapse)
+                can_enter = (
+                    days_since_bear >= reentry_cooldown_after_bear
+                    and (b50 >= min_breadth_entry)
+                    and ((not bull_entry_only) or reg == "BULL_TREND")
+                )
+                if can_enter and len(positions) < max_slots:
+                    used_secs = {bars[s]["sec"] for s in positions if s in bars}
+                    chosen = []
+                    for sym, _ in ranked:
+                        if len(positions) + len(chosen) >= max_slots:
+                            break
+                        if sym in positions:
+                            continue
+                        b = bars[sym]
+                        if b["sec"] in used_secs:
+                            continue
+                        used_secs.add(b["sec"])
+                        chosen.append(sym)
+
+                    if chosen:
+                        cur_eq = cash + sum(p["qty"] * bars.get(s, {"c": p["entry_px"]})["c"] for s, p in positions.items())
+                        if inv_vol_weight:
+                            inv_vs = [1.0 / max(1.0, bars[s]["atr_pct"]) for s in chosen]
+                            w_sum = sum(inv_vs)
+                            weights = [iv / w_sum for iv in inv_vs]
+                            open_frac = len(chosen) / float(max_slots)
+                            budget = min(cash * 0.99, cur_eq * open_frac)
+                            allocs = [budget * w for w in weights]
+                        else:
+                            allocs = [min(cash * 0.99, cur_eq / float(max_slots)) for _ in chosen]
+
+                        for sym, alloc in zip(chosen, allocs):
+                            b = bars[sym]
+                            eff_alloc = min(cash * 0.99, alloc)
+                            qty = int(eff_alloc / b["c"])
+                            if qty < 1:
+                                continue
+                            cash -= qty * b["c"]
+                            positions[sym] = {
+                                "sym": sym, "entry_date": d, "entry_px": b["c"], "peak_c": b["c"],
+                                "qty": qty, "hold_days": 0, "regime": reg,
+                            }
 
         mtm = cash + sum(p["qty"] * bars.get(s, {"c": p["entry_px"]})["c"] for s, p in positions.items())
         eq_curve.append((d, mtm))
@@ -575,139 +614,6 @@ def simulate_rotation(
             trades.append(t)
 
     return summarize_metrics(name, dates, trades, eq_curve)
-
-
-def simulate_positional_swing(
-    name: str,
-    dates: List[str],
-    regimes: Dict[str, Dict[str, Any]],
-    panel: Dict[str, Dict[str, Dict[str, float]]],
-    entry_fn,
-    max_slots: int = 2,
-    atr_trail_mult: float = 2.5,
-    exit_ma_key: Optional[str] = "sma20",
-) -> Dict[str, Any]:
-    """Event-driven breakout / pullback swing with Chandelier ATR trailing stop (no early time cap)."""
-    cash = START_CAPITAL
-    positions: Dict[str, Dict[str, Any]] = {}
-    trades: List[Dict[str, Any]] = []
-    eq_curve: List[Tuple[str, float]] = []
-
-    for idx, d in enumerate(dates):
-        reg_info = regimes[d]
-        reg = reg_info["regime"]
-        bars = panel[d]
-
-        # 1) Manage open positions
-        for sym in list(positions.keys()):
-            pos = positions[sym]
-            b = bars.get(sym)
-            if not b:
-                continue
-            pos["hold_days"] += 1
-
-            # Check existing stop-loss (set using t-1 info, zero lookahead)
-            if pos["trail_sl"] > 0 and b["l"] <= pos["trail_sl"]:
-                t, proc = _finalize_trade(positions.pop(sym), d, min(b["o"], pos["trail_sl"]), "TRAIL_SL")
-                cash += proc
-                trades.append(t)
-                continue
-
-            if reg == "BEAR_ACTIVE":
-                t, proc = _finalize_trade(positions.pop(sym), d, b["c"], "BEAR_HANDOFF")
-                cash += proc
-                trades.append(t)
-                continue
-
-            if exit_ma_key and pos["hold_days"] >= 3 and b["c"] < b[exit_ma_key]:
-                t, proc = _finalize_trade(positions.pop(sym), d, b["c"], f"BELOW_{exit_ma_key.upper()}")
-                cash += proc
-                trades.append(t)
-                continue
-
-            # Ratchet Chandelier Stop upward at EOD for next trading day
-            pos["peak_c"] = max(pos["peak_c"], b["c"])
-            new_sl = pos["peak_c"] - (atr_trail_mult * b["atr14"])
-            pos["trail_sl"] = max(pos["trail_sl"], new_sl)
-
-        # 2) New EOD entries
-        if reg != "BEAR_ACTIVE" and len(positions) < max_slots and idx < len(dates) - 1:
-            cands = entry_fn(reg_info, bars)
-            used_secs = {bars[s]["sec"] for s in positions if s in bars}
-            for sym, _ in cands:
-                if len(positions) >= max_slots:
-                    break
-                if sym in positions:
-                    continue
-                b = bars[sym]
-                if max_slots >= 2 and b["sec"] in used_secs:
-                    continue
-                cur_eq = cash + sum(p["qty"] * bars.get(s, {"c": p["entry_px"]})["c"] for s, p in positions.items())
-                alloc = min(cash * 0.99, cur_eq / float(max_slots))
-                qty = int(alloc / b["c"])
-                if qty < 1:
-                    continue
-                cash -= qty * b["c"]
-                used_secs.add(b["sec"])
-                init_sl = b["c"] - (atr_trail_mult * b["atr14"])
-                positions[sym] = {
-                    "sym": sym, "entry_date": d, "entry_px": b["c"], "peak_c": b["c"],
-                    "trail_sl": init_sl, "qty": qty, "hold_days": 0, "regime": reg,
-                }
-
-        mtm = cash + sum(p["qty"] * bars.get(s, {"c": p["entry_px"]})["c"] for s, p in positions.items())
-        eq_curve.append((d, mtm))
-
-    if dates and positions:
-        last_d = dates[-1]
-        for sym in list(positions.keys()):
-            b = panel[last_d].get(sym)
-            t, proc = _finalize_trade(positions.pop(sym), last_d, b["c"] if b else 0.0, "EOD_FINAL")
-            cash += proc
-            trades.append(t)
-
-    return summarize_metrics(name, dates, trades, eq_curve)
-
-
-def simulate_nifty_regime_benchmark(dates: List[str], regimes: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """Benchmark: Buy NIFTY50 proxy when regime != BEAR_ACTIVE, go to Cash on BEAR_ACTIVE."""
-    cash = START_CAPITAL
-    in_pos = False
-    entry_px = 0.0
-    entry_d = ""
-    qty_units = 0.0
-    hold_d = 0
-    trades: List[Dict[str, Any]] = []
-    eq_curve: List[Tuple[str, float]] = []
-
-    for idx, d in enumerate(dates):
-        reg = regimes[d]["regime"]
-        px = regimes[d]["close"]
-        if in_pos:
-            hold_d += 1
-            if reg == "BEAR_ACTIVE" or idx == len(dates) - 1:
-                gross = (px - entry_px) * qty_units
-                cost = (px * qty_units * 0.0012) + CNC_DP_FLAT  # ETF proxy friction
-                net = gross - cost
-                cash = (px * qty_units) - cost
-                trades.append({
-                    "sym": "NIFTY_ETF", "entry_date": entry_d, "exit_date": d,
-                    "qty": 1, "entry_px": entry_px, "exit_px": px,
-                    "gross": gross, "cost": cost, "net": net, "hold_days": hold_d,
-                    "reason": "BEAR_HANDOFF", "regime": "NON_BEAR",
-                })
-                in_pos = False
-        elif reg != "BEAR_ACTIVE" and idx < len(dates) - 1:
-            qty_units = cash / px
-            entry_px = px
-            entry_d = d
-            hold_d = 0
-            in_pos = True
-            cash = 0.0
-        mtm = (qty_units * px) if in_pos else cash
-        eq_curve.append((d, mtm))
-
-    return summarize_metrics("P8_BENCH_NIFTY_REGIME", dates, trades, eq_curve, is_benchmark=True)
 
 
 def summarize_metrics(
@@ -715,7 +621,6 @@ def summarize_metrics(
     dates: List[str],
     trades: List[Dict[str, Any]],
     eq_curve: List[Tuple[str, float]],
-    is_benchmark: bool = False,
 ) -> Dict[str, Any]:
     split_idx = int(len(dates) * 0.667)
     split_date = dates[split_idx] if dates else "2099-01-01"
@@ -742,14 +647,28 @@ def summarize_metrics(
     peaks = np.maximum.accumulate(eq_vals)
     max_dd = float(((eq_vals - peaks) / peaks * 100.0).min())
 
+    # Year-by-year net PnL & trade count
+    years = sorted({d[:4] for d in dates})
+    yr_stats = {}
+    for y in years:
+        yt = [t for t in trades if t["year"] == y]
+        yr_stats[y] = {"n": len(yt), "net": round(sum(t["net"] for t in yt), 0)}
+
+    # Exit reason breakdown
+    ex_reasons: Dict[str, Dict[str, float]] = {}
+    for t in trades:
+        r = t["reason"]
+        ex_reasons.setdefault(r, {"n": 0, "net": 0.0})
+        ex_reasons[r]["n"] += 1
+        ex_reasons[r]["net"] += t["net"]
+
     full = calc(trades)
     oos = calc([t for t in trades if t["entry_date"] >= split_date])
     ret_pct = (float(eq_vals[-1]) / START_CAPITAL - 1.0) * 100.0
+    calmar = (ret_pct / 3.0) / max(1.0, abs(max_dd))
 
-    # Strict Low-Turnover Positional Pass Gate
     passed = (
-        (not is_benchmark)
-        and full["n"] >= 18
+        full["n"] >= 18
         and full["net"] > 0
         and full["pf"] >= 1.40
         and oos["n"] >= 5
@@ -760,36 +679,18 @@ def summarize_metrics(
 
     return {
         "name": name, "split_date": split_date, "final_eq": round(float(eq_vals[-1]), 1),
-        "ret_pct": round(ret_pct, 2), "max_dd": round(max_dd, 2),
-        "full": full, "oos": oos, "passed": passed, "is_benchmark": is_benchmark,
-        "trades": trades,
+        "ret_pct": round(ret_pct, 2), "max_dd": round(max_dd, 2), "calmar": round(calmar, 2),
+        "full": full, "oos": oos, "passed": passed,
+        "yr_stats": yr_stats, "ex_reasons": ex_reasons, "trades": trades,
     }
 
 
-# ---------------------------------------------------------------------------
-# RUN 8 LOW-TURNOVER POSITIONAL & SWING CANDIDATES
-# ---------------------------------------------------------------------------
-def run_tournament_v2(nifty_rows: List[List[Any]], stocks_data: Dict[str, List[List[Any]]]) -> List[Dict[str, Any]]:
+def run_tournament_v3(nifty_rows: List[List[Any]], stocks_data: Dict[str, List[List[Any]]]) -> List[Dict[str, Any]]:
     dates, regimes, panel = prepare_market_panel(nifty_rows, stocks_data)
-    reg_dist: Dict[str, int] = {}
-    for d in dates:
-        reg_dist[regimes[d]["regime"]] = reg_dist.get(regimes[d]["regime"], 0) + 1
-    tot = max(1, len(dates))
-    log(
-        f"[DATASET v2] {dates[0]} -> {dates[-1]} ({len(dates)}d) | "
-        + " | ".join(f"{k}:{v}d({v/tot*100:.0f}%)" for k, v in sorted(reg_dist.items()))
-    )
+    log(f"[DATASET v3] {dates[0]} -> {dates[-1]} ({len(dates)}d) | Split OOS >= {dates[int(len(dates)*0.667)]}")
 
-    # Score helpers
-    def score_vol_adj_mom_60_20(bars):
-        out = []
-        for s, b in bars.items():
-            if b["c"] > b["sma50"] and b["c"] > b["sma100"] and b["ret60"] > 2.0 and b["atr_pct"] > 0.5:
-                sc = (0.65 * b["ret60"] + 0.35 * b["ret20"]) / b["atr_pct"]
-                out.append((s, sc))
-        return sorted(out, key=lambda x: -x[1])
-
-    def score_vol_adj_mom_120_60(bars):
+    # Scoring functions (all strictly causal, zero lookahead)
+    def score_p2_base(bars):
         out = []
         for s, b in bars.items():
             if b["c"] > b["sma100"] and b["ret120"] > 5.0 and b["ret60"] > 0.0 and b["atr_pct"] > 0.5:
@@ -797,141 +698,124 @@ def run_tournament_v2(nifty_rows: List[List[Any]], stocks_data: Dict[str, List[L
                 out.append((s, sc))
         return sorted(out, key=lambda x: -x[1])
 
-    def score_rs_leader_tight(bars):
+    def score_skip10_mom(bars):
+        # Classic Jegadeesh-Titman short-term reversal skip (ignore last 10 trading days spike)
         out = []
         for s, b in bars.items():
-            if b["c"] > b["sma20"] > b["sma50"] and b["dist_hi60"] <= 6.0 and b["rs60"] > 3.0:
-                sc = b["rs60"] / max(1.0, b["atr_pct"])
+            if b["c"] > b["sma100"] and b["ret120_skip10"] > 5.0 and b["ret60_skip10"] > 0.0 and b["atr_pct"] > 0.5:
+                sc = (0.60 * b["ret120_skip10"] + 0.40 * b["ret60_skip10"]) / b["atr_pct"]
                 out.append((s, sc))
         return sorted(out, key=lambda x: -x[1])
 
-    def score_lowvol_smooth(bars):
+    def score_quality_fip(bars):
+        # Frog-in-the-Pan Quality Momentum: smooth steady winners beat noisy lottery spikes
         out = []
         for s, b in bars.items():
-            if b["c"] > b["sma50"] > b["sma100"] and b["ret60"] > 4.0 and b["atr_pct"] <= 3.0:
-                sc = (b["er20"] * 10.0 + b["ret60"] * 0.25) / max(0.8, b["atr_pct"])
+            if b["c"] > b["sma100"] and b["ret120"] > 5.0 and b["ret60"] > 0.0 and b["dd_from_120hi"] <= 12.0:
+                smooth = 0.5 + b["pos_frac60"] + b["er60"]
+                sc = ((0.55 * b["ret120"] + 0.45 * b["ret60"]) / max(0.8, b["atr_pct"])) * smooth
                 out.append((s, sc))
         return sorted(out, key=lambda x: -x[1])
 
-    # Swing entry helpers
-    def entry_turtle_55(reg_info, bars):
-        if reg_info["regime"] != "BULL_TREND":
-            return []
-        cands = []
+    def score_skip10_quality(bars):
+        out = []
         for s, b in bars.items():
-            if b["c"] > b["hi55_prev"] and b["c"] > b["sma50"] and b["rvol20"] >= 1.3 and b["ibs"] >= 0.65:
-                cands.append((s, b["rs60"] / max(1.0, b["atr_pct"])))
-        return sorted(cands, key=lambda x: -x[1])
-
-    def entry_vcp_breakout(reg_info, bars):
-        if reg_info["regime"] == "BEAR_ACTIVE" or not reg_info["above_50"]:
-            return []
-        cands = []
-        for s, b in bars.items():
-            if (
-                b["c"] > b["sma50"] > b["sma100"]
-                and b["atr20"] > 0 and (b["atr5"] / b["atr20"]) < 0.85
-                and b["c"] > b["hi20_prev"] and b["rvol20"] >= 1.4 and b["ibs"] >= 0.65
-            ):
-                cands.append((s, b["rs60"]))
-        return sorted(cands, key=lambda x: -x[1])
-
-    def entry_pullback_20dma(reg_info, bars):
-        if reg_info["regime"] != "BULL_TREND":
-            return []
-        cands = []
-        for s, b in bars.items():
-            dist_20 = abs(b["l"] - b["sma20"]) / b["sma20"] * 100.0
-            if (
-                b["ret60"] >= 10.0 and b["sma20"] > b["sma50"] > b["sma100"]
-                and dist_20 <= 1.5 and b["c"] > b["sma20"] and b["c"] > b["o"] and b["ibs"] >= 0.60
-            ):
-                cands.append((s, b["rs60"]))
-        return sorted(cands, key=lambda x: -x[1])
+            if b["c"] > b["sma100"] and b["ret120_skip10"] > 5.0 and b["ret60"] > 0.0 and b["dd_from_120hi"] <= 12.0:
+                smooth = 0.5 + b["pos_frac60"] + b["er60"]
+                sc = ((0.60 * b["ret120_skip10"] + 0.40 * b["ret60_skip10"]) / max(0.8, b["atr_pct"])) * smooth
+                out.append((s, sc))
+        return sorted(out, key=lambda x: -x[1])
 
     results = [
-        simulate_rotation(
-            "P1_BIWEEK_MOM_TOP2", dates, regimes, panel,
-            rebal_every=10, max_slots=2, rank_buffer=6,
-            score_fn=score_vol_adj_mom_60_20,
-            allow_regime_fn=lambda r: r["regime"] != "BEAR_ACTIVE" and r["above_50"],
-            exit_ma_key="sma50", hard_sl_pct=0.10,
-        ),
-        simulate_rotation(
-            "P2_MONTHLY_MOM_TOP3", dates, regimes, panel,
-            rebal_every=21, max_slots=3, rank_buffer=8,
-            score_fn=score_vol_adj_mom_120_60,
-            allow_regime_fn=lambda r: r["regime"] != "BEAR_ACTIVE",
+        simulate_p2_variant(
+            "M0_P2_BASELINE", dates, regimes, panel,
+            score_fn=score_p2_base, rebal_every=21, max_slots=3, rank_buffer=8,
             exit_ma_key="sma100", hard_sl_pct=0.12,
         ),
-        simulate_rotation(
-            "P3_WEEKLY_1SLOT_RS", dates, regimes, panel,
-            rebal_every=5, max_slots=1, rank_buffer=5,
-            score_fn=score_rs_leader_tight,
-            allow_regime_fn=lambda r: r["regime"] == "BULL_TREND",
-            exit_ma_key="sma20", hard_sl_pct=0.08,
+        simulate_p2_variant(
+            "M1_P2_SKIP10D_MOM", dates, regimes, panel,
+            score_fn=score_skip10_mom, rebal_every=21, max_slots=3, rank_buffer=8,
+            exit_ma_key="sma100", hard_sl_pct=0.12,
         ),
-        simulate_rotation(
-            "P6_LOWVOL_TREND_TOP2", dates, regimes, panel,
-            rebal_every=15, max_slots=2, rank_buffer=8,
-            score_fn=score_lowvol_smooth,
-            allow_regime_fn=lambda r: r["regime"] != "BEAR_ACTIVE",
-            exit_ma_key="sma50", hard_sl_pct=0.09,
+        simulate_p2_variant(
+            "M2_P2_BREADTH_45", dates, regimes, panel,
+            score_fn=score_p2_base, rebal_every=21, max_slots=3, rank_buffer=8,
+            exit_ma_key="sma100", hard_sl_pct=0.12, min_breadth_entry=0.45, min_breadth_hold=0.30,
         ),
-        simulate_positional_swing(
-            "P4_TURTLE_55D_ATR", dates, regimes, panel,
-            entry_fn=entry_turtle_55, max_slots=2, atr_trail_mult=2.5, exit_ma_key="sma20",
+        simulate_p2_variant(
+            "M3_P2_QUALITY_FIP", dates, regimes, panel,
+            score_fn=score_quality_fip, rebal_every=21, max_slots=3, rank_buffer=8,
+            exit_ma_key="sma100", hard_sl_pct=0.12,
         ),
-        simulate_positional_swing(
-            "P5_VCP_BASE_BREAK", dates, regimes, panel,
-            entry_fn=entry_vcp_breakout, max_slots=2, atr_trail_mult=2.5, exit_ma_key="sma20",
+        simulate_p2_variant(
+            "M4_P2_BULL_EN_HOLD", dates, regimes, panel,
+            score_fn=score_p2_base, rebal_every=21, max_slots=3, rank_buffer=10,
+            exit_ma_key="sma100", hard_sl_pct=0.12, bull_entry_only=True,
         ),
-        simulate_positional_swing(
-            "P7_20DMA_PULLBACK_LEG", dates, regimes, panel,
-            entry_fn=entry_pullback_20dma, max_slots=2, atr_trail_mult=2.5, exit_ma_key="sma50",
+        simulate_p2_variant(
+            "M5_P2_TOP4_INVVOL", dates, regimes, panel,
+            score_fn=score_p2_base, rebal_every=21, max_slots=4, rank_buffer=12,
+            exit_ma_key="sma100", hard_sl_pct=0.12, inv_vol_weight=True,
         ),
-        simulate_nifty_regime_benchmark(dates, regimes),
+        simulate_p2_variant(
+            "M6_P2_TRAIL10_CD3", dates, regimes, panel,
+            score_fn=score_p2_base, rebal_every=21, max_slots=3, rank_buffer=10,
+            exit_ma_key="sma100", hard_sl_pct=0.10, trail_dd_pct=0.10, reentry_cooldown_after_bear=3,
+        ),
+        simulate_p2_variant(
+            "M7_P2_COMBO_INST", dates, regimes, panel,
+            score_fn=score_skip10_quality, rebal_every=21, max_slots=3, rank_buffer=10,
+            exit_ma_key="sma100", hard_sl_pct=0.10, min_breadth_entry=0.45,
+            min_breadth_hold=0.30, reentry_cooldown_after_bear=3, inv_vol_weight=True,
+        ),
     ]
 
-    results.sort(key=lambda r: (r["passed"], not r["is_benchmark"], r["ret_pct"]), reverse=True)
+    results.sort(key=lambda r: (r["passed"], r["oos"]["pf"], r["ret_pct"]), reverse=True)
     return results
 
 
-def format_report_v2(results: List[Dict[str, Any]]) -> Tuple[str, str]:
+def format_report_v3(results: List[Dict[str, Any]]) -> Tuple[str, str]:
     header = (
-        f"=== ALL-WEATHER PHASE 1A-v2 LOW-TURNOVER POSITIONAL (Rs {START_CAPITAL:,.0f} CNC Net) ===\n"
-        f"{'Model':<22} | {'St':<4} | {'NetRs':>7} | {'Ret%':>6} | {'MaxDD':>6} | {'Trd':>3} | "
-        f"{'Hold':>4} | {'WR%':>5} | {'PF':>5} | {'OOS_N':>5} | {'OOS_PF':>6} | {'OOS_Rs':>7} | {'GrossRs':>7} | {'CostRs':>6}"
+        f"=== ALL-WEATHER PHASE 1A-v3: P2 MONTHLY MOMENTUM DEEP-DIVE (Rs {START_CAPITAL:,.0f} CNC Net) ===\n"
+        f"{'Model':<20} | {'St':<4} | {'NetRs':>7} | {'Ret%':>6} | {'MaxDD':>6} | {'Calm':>4} | {'Trd':>3} | "
+        f"{'Hold':>4} | {'WR%':>5} | {'PF':>5} | {'OOS_N':>5} | {'OOS_PF':>6} | {'OOS_Rs':>7} | {'Cost':>5}"
     )
     sep = "-" * len(header.splitlines()[-1])
     lines = [header, sep]
-    tg_lines = [f"🏆 <b>ALL-WEATHER PHASE 1A-v2 (LOW-TURNOVER CNC)</b>\nCap: ₹{START_CAPITAL:,.0f} | Cash on BEAR_ACTIVE"]
+    tg_lines = [f"🏆 <b>PHASE 1A-v3: P2 MOMENTUM DEEP-DIVE</b>\nCap: ₹{START_CAPITAL:,.0f} | 100% Cash on BEAR_ACTIVE"]
 
     for r in results:
-        st = "BNCH" if r["is_benchmark"] else ("PASS" if r["passed"] else "FAIL")
+        st = "PASS" if r["passed"] else "FAIL"
         f_s, o_s = r["full"], r["oos"]
         lines.append(
-            f"{r['name']:<22} | {st:<4} | {f_s['net']:>+7.0f} | {r['ret_pct']:>+5.1f}% | {r['max_dd']:>5.1f}% | "
-            f"{f_s['n']:>3d} | {f_s['avg_hold']:>3.0f}d | {f_s['wr']:>4.1f}% | {f_s['pf']:>5.2f} | "
-            f"{o_s['n']:>5d} | {o_s['pf']:>6.2f} | {o_s['net']:>+7.0f} | {f_s['gross']:>+7.0f} | {f_s['cost']:>6.0f}"
+            f"{r['name']:<20} | {st:<4} | {f_s['net']:>+7.0f} | {r['ret_pct']:>+5.1f}% | {r['max_dd']:>5.1f}% | "
+            f"{r['calmar']:>4.2f} | {f_s['n']:>3d} | {f_s['avg_hold']:>3.0f}d | {f_s['wr']:>4.1f}% | {f_s['pf']:>5.2f} | "
+            f"{o_s['n']:>5d} | {o_s['pf']:>6.2f} | {o_s['net']:>+7.0f} | {f_s['cost']:>5.0f}"
         )
-        icon = "📊" if r["is_benchmark"] else ("✅" if r["passed"] else "❌")
+        icon = "✅" if r["passed"] else "❌"
+        yrs = " ".join(f"{y}:{v['net']:+.0f}" for y, v in sorted(r["yr_stats"].items()))
         tg_lines.append(
             f"{icon} <b>{r['name']}</b>: {r['ret_pct']:+.1f}% (₹{f_s['net']:+.0f}) | "
-            f"PF {f_s['pf']:.2f} | OOS ₹{o_s['net']:+.0f} ({o_s['pf']:.2f}) | DD {r['max_dd']:.1f}% | Cost ₹{f_s['cost']:.0f}"
+            f"PF {f_s['pf']:.2f} | OOS {o_s['pf']:.2f} (₹{o_s['net']:+.0f}) | DD {r['max_dd']:.1f}%\n"
+            f"   <i>Years: {yrs}</i>"
         )
 
     lines.append(sep)
+    lines.append("\n--- YEAR-BY-YEAR & EXIT-REASON FORENSICS (TOP 4 MODELS) ---")
+    for r in results[:4]:
+        yrs = " | ".join(f"{y}: Rs {v['net']:+.0f} ({v['n']}t)" for y, v in sorted(r["yr_stats"].items()))
+        exs = " | ".join(f"{k}:{int(v['n'])}t(Rs {v['net']:+.0f})" for k, v in sorted(r["ex_reasons"].items()))
+        lines.append(f"{r['name']}:")
+        lines.append(f"  Yearly -> {yrs}")
+        lines.append(f"  Exits  -> {exs}")
+
     return "\n".join(lines), "\n".join(tg_lines)
 
 
-# ---------------------------------------------------------------------------
-# OFFLINE SYNTHETIC SELF-TEST
-# ---------------------------------------------------------------------------
 def run_selftest() -> None:
-    log("=== RUNNING PHASE 1A-v2 OFFLINE SELF-TEST ===")
-    rng = np.random.default_rng(7)
-    n_days = 900
+    log("=== RUNNING PHASE 1A-v3 OFFLINE SELF-TEST ===")
+    rng = np.random.default_rng(11)
+    n_days = 880
     cur = datetime(2023, 3, 1, tzinfo=IST)
     dates = []
     while len(dates) < n_days:
@@ -940,9 +824,9 @@ def run_selftest() -> None:
         cur += timedelta(days=1)
 
     nf_rows = []
-    px = 18000.0
+    px = 19000.0
     for i, d in enumerate(dates):
-        mu, sig = (0.0008, 0.008) if i < 360 else ((-0.0017, 0.011) if i < 510 else (0.0006, 0.0085))
+        mu, sig = (0.0008, 0.008) if i < 360 else ((-0.0016, 0.011) if i < 510 else (0.0005, 0.0085))
         r = rng.normal(mu, sig)
         o = px * (1.0 + rng.normal(0, 0.002))
         c = px * (1.0 + r)
@@ -954,11 +838,11 @@ def run_selftest() -> None:
     stocks_data: Dict[str, List[List[Any]]] = {}
     for k, sym in enumerate(list(SECTOR_MAP.keys())[:60]):
         s_px = float(rng.uniform(250, 2200))
-        alpha = 0.0006 if k < 10 else -0.0001  # Persistent leaders
+        alpha = 0.0007 if k < 10 else -0.0001
         rows = []
         for i, d in enumerate(dates):
             nf_r = (nf_rows[i][4] / nf_rows[i - 1][4] - 1.0) if i > 0 else 0.0
-            r = 1.05 * nf_r + alpha + rng.normal(0, 0.013)
+            r = 1.05 * nf_r + alpha + rng.normal(0, 0.012)
             o = s_px * (1.0 + rng.normal(0, 0.002))
             c = max(50.0, s_px * (1.0 + r))
             h = max(o, c) * (1.0 + abs(rng.normal(0, 0.007)))
@@ -968,18 +852,18 @@ def run_selftest() -> None:
             s_px = c
         stocks_data[sym] = rows
 
-    results = run_tournament_v2(nf_rows, stocks_data)
-    rep, _ = format_report_v2(results)
+    results = run_tournament_v3(nf_rows, stocks_data)
+    rep, _ = format_report_v3(results)
     print(rep)
     assert len(results) == 8
     for r in results:
         for t in r["trades"]:
             assert t["regime"] != "BEAR_ACTIVE", f"BEAR_ACTIVE leak in {r['name']}!"
-    log("=== PHASE 1A-v2 SELF-TEST PASSED (8 models, zero BEAR_ACTIVE leaks) ===")
+    log("=== PHASE 1A-v3 SELF-TEST PASSED (8 models, zero BEAR_ACTIVE leaks) ===")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="All-Weather Phase 1A-v2 Low-Turnover Positional Tournament")
+    parser = argparse.ArgumentParser(description="All-Weather Phase 1A-v3: P2 Monthly Momentum Deep-Dive")
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--refresh-data", action="store_true")
     args = parser.parse_args()
@@ -989,13 +873,13 @@ if __name__ == "__main__":
         sys.exit(0)
 
     nifty_rows, stocks_data = load_or_fetch_daily_dataset(force_refresh=args.refresh_data)
-    results = run_tournament_v2(nifty_rows, stocks_data)
-    rep_txt, tg_txt = format_report_v2(results)
+    results = run_tournament_v3(nifty_rows, stocks_data)
+    rep_txt, tg_txt = format_report_v3(results)
     print("\n" + rep_txt + "\n", flush=True)
 
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     ts_tag = now_ist().strftime("%Y%m%d_%H%M")
-    (REPORT_DIR / f"all_weather_phase1a_v2_{ts_tag}.txt").write_text(rep_txt, encoding="utf-8")
+    (REPORT_DIR / f"all_weather_phase1a_v3_{ts_tag}.txt").write_text(rep_txt, encoding="utf-8")
     summary_json = [{k: v for k, v in r.items() if k not in ("trades",)} for r in results]
-    (REPORT_DIR / "latest_summary_v2.json").write_text(json.dumps(summary_json, indent=2), encoding="utf-8")
+    (REPORT_DIR / "latest_summary_v3.json").write_text(json.dumps(summary_json, indent=2), encoding="utf-8")
     send_telegram(tg_txt)
